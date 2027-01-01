@@ -1,15 +1,15 @@
-// HomeNowPlaying (v0.4.6) for jinsb
+// HomeNowPlaying (v0.4.7) for jinsb
 // Target: iPhone 17 Pro / iOS 27.2.1 (SpringBoard Home Screen Page 1 dock area)
 // Native iOS 27 Liquid Glass Now Playing card:
 //   - Attached directly to SBRootFolderView for guaranteed button & scrub bar hit-testing
-//   - Ultra-clear UIGlassEffect -> MTMaterialView -> UIBlurEffect backdrop with 0.5pt glass rim & micro text shadows
+//   - Ultra-clear UIGlassEffect -> MTMaterialView -> UIBlurEffect backdrop with allowsGroupOpacity & unified rim
+//   - Flicker-free alpha-only visibility transitions (never hidden=true) + predictive Page 1 return
 //   - Multi-tier track skip (SBMediaController internal cmd -> MediaRemote -> MPMusicPlayerController) + idle guard
 //   - Interactive tap & drag scrubbable progress bar with live expansion animation & safe seek
-//   - Musical envelope 6-bar equalizer (attack/release phrasing, band profiles, neighbor wave coupling, zero idle CPU)
-//   - Predictive Page 1 return & instant low-frequency hooks (zero per-frame hooks) + snappy current-state fades
+//   - Dynamic 120Hz GPU CAKeyframeAnimation 6-bar equalizer (24pt base bars, scale.y 0.18..1.00, 6 coprime cycles)
 // Compatible with both resident mode (resident.js) and bridge mode (Script.m).
 
-const VERSION = "0.4.6";
+const VERSION = "0.4.7";
 const TAG = 0x484E50;          // "HNP" (4738640)
 const BTN_PREV_TAG = 0x484E51;
 const BTN_TOGGLE_TAG = 0x484E52;
@@ -78,33 +78,56 @@ const UI = {
   artistHeight: 19,
   titleArtistGap: 2.5,         // tight Apple typography spacing (2..3pt)
 
-  // Organic Musical-Envelope 6-bar Equalizer (top-right, total width ~24pt)
-  // Lightweight 0.16s timer ONLY while playing + visible + not scrubbing (0% idle CPU).
-  // Models phrase accents, brief rests, per-band profiles, and neighbor wave coupling.
+  // Dynamic 120Hz GPU 6-bar Equalizer (top-right, 26pt tall container, clipsToBounds = false)
+  // Native CAKeyframeAnimation("transform.scale.y") on 24pt base capsule bars (scale 0.18..1.00 -> ~4pt..24pt)
+  // with 6 mutually coprime cycles and irregular 10-11 step energy curves (0% JS CPU while playing).
   eqBarCount: 6,
-  eqBarWidth: 2.3,
-  eqBarGap: 2.0,
-  eqHeight: 18,
-  eqDotHeight: 3.0,            // native Apple 3pt resting dots when paused
-  eqAlphaPlaying: 0.74,        // refined translucent vibrancy presence
+  eqBarWidth: 2.8,             // crisp 2.5..3pt rounded capsule bar
+  eqBarGap: 2.4,
+  eqHeight: 26,                // generous 26..28pt container height
+  eqBaseHeight: 24,            // 22..24pt full-height base capsule scaled symmetrically via anchorPoint (0.5, 0.5)
+  eqPausedScaleY: 0.14,        // ~3.36pt resting dot when paused
+  eqPlayingRestScaleY: 0.55,   // mid-height model transform while playing
+  eqAlphaPlaying: 0.80,        // lively translucent vibrancy presence
   eqAlphaPaused: 0.24,
-  eqTickInterval: 0.16,        // 0.14..0.18s musical envelope step
-  eqAttackDuration: 0.13,      // snappy attack on strong beats
-  eqReleaseDuration: 0.18,     // smooth musical decay on release
-  eqPauseAnimDuration: 0.22,
+  eqPauseAnimDuration: 0.20,
   eqBarsSpec: [
-    // Band 0 (sub-bass, left outer): delicate warm follow
-    { minH: 3.0, maxH: 10.5, gain: 0.70, phase: 0.10 },
-    // Band 1 (low-mid): expressive body bounce
-    { minH: 3.2, maxH: 15.0, gain: 0.90, phase: 0.85 },
-    // Band 2 (mid / vocal, center-left): tallest dynamic peak
-    { minH: 3.6, maxH: 18.0, gain: 1.00, phase: 1.65 },
-    // Band 3 (upper-mid / snare, center-right): crisp tall peaks
-    { minH: 3.6, maxH: 17.5, gain: 0.98, phase: 2.40 },
-    // Band 4 (presence): lively melodic shimmer
-    { minH: 3.2, maxH: 14.5, gain: 0.88, phase: 3.20 },
-    // Band 5 (treble / hi-hat, right outer): delicate high accents
-    { minH: 3.0, maxH: 10.0, gain: 0.68, phase: 4.00 }
+    // Bar 0 (left outer, bass slam): 0.67s
+    {
+      duration: 0.67, phase: 0.08,
+      values: [0.20, 0.78, 0.24, 0.92, 0.30, 0.58, 0.86, 0.18, 0.64, 0.20],
+      times:  [0.00, 0.11, 0.22, 0.35, 0.46, 0.58, 0.70, 0.81, 0.91, 1.00]
+    },
+    // Bar 1 (low-mid bounce): 0.83s
+    {
+      duration: 0.83, phase: 0.21,
+      values: [0.26, 0.96, 0.32, 0.68, 0.18, 0.90, 0.44, 0.84, 0.22, 0.74, 0.26],
+      times:  [0.00, 0.09, 0.19, 0.29, 0.40, 0.51, 0.61, 0.72, 0.82, 0.91, 1.00]
+    },
+    // Bar 2 (center-left hero, widest jump): 0.59s
+    {
+      duration: 0.59, phase: 0.11,
+      values: [0.30, 1.00, 0.22, 0.88, 0.42, 0.98, 0.18, 0.76, 0.52, 0.30],
+      times:  [0.00, 0.10, 0.21, 0.33, 0.45, 0.56, 0.68, 0.79, 0.90, 1.00]
+    },
+    // Bar 3 (center-right hero, crisp punch): 0.91s
+    {
+      duration: 0.91, phase: 0.37,
+      values: [0.22, 0.84, 0.98, 0.20, 0.72, 0.36, 1.00, 0.28, 0.90, 0.18, 0.22],
+      times:  [0.00, 0.08, 0.18, 0.30, 0.41, 0.50, 0.62, 0.73, 0.84, 0.93, 1.00]
+    },
+    // Bar 4 (upper-mid shimmer): 0.73s
+    {
+      duration: 0.73, phase: 0.17,
+      values: [0.24, 0.72, 0.18, 0.94, 0.38, 0.82, 0.20, 0.90, 0.46, 0.24],
+      times:  [0.00, 0.12, 0.23, 0.36, 0.48, 0.60, 0.71, 0.82, 0.92, 1.00]
+    },
+    // Bar 5 (right outer, hi-hat sparkle): 0.61s
+    {
+      duration: 0.61, phase: 0.29,
+      values: [0.18, 0.86, 0.22, 0.56, 0.88, 0.18, 0.74, 0.30, 0.80, 0.18],
+      times:  [0.00, 0.10, 0.20, 0.32, 0.45, 0.57, 0.69, 0.80, 0.91, 1.00]
+    }
   ],
 
   // Middle row: interactive vibrancy capsule progress bar + restrained monospaced time labels
@@ -181,9 +204,10 @@ let ambientArtView = null;   // diffused artwork color bleed behind glass
 let blurView = null;         // active backdrop view (UIVisualEffectView or MTMaterialView)
 let activeMaterialKind = "none";
 let scrimView = null;
-let rimGradientLayer = null; // top-edge-only specular glass highlight
+let rimOverlayView = null;   // unified rim host inside glassBody (prevents independent border flash)
+let rimGradientLayer = null; // 0.5pt glass specular rim inside rimOverlayView
 let rimMaskLayer = null;     // continuous-curve hairline border mask
-let topHighlightView = null; // 0.5pt top-only highlight fallback (never a 4-sided box)
+let topHighlightView = null; // 0.5pt top-only highlight fallback inside rimOverlayView
 let artworkShadowView = null;
 let artworkView = null;
 let titleLabel = null;
@@ -191,10 +215,6 @@ let artistLabel = null;
 let eqContainer = null;
 let eqBars = [];
 let eqAnimating = false;
-let eqTimerStop = null;
-let eqStep = 0;
-let eqEnergy = 0.45;
-let eqBarHeights = [3.0, 3.0, 3.0, 3.0, 3.0, 3.0];
 let eqTrackSeed = 0;
 let eqAppliedTrackKey = "";
 let mcControlsProbed = false;
@@ -1029,21 +1049,27 @@ function onHomeWillEndDragging(trigger, sv, velocity) {
 function onHomeDragEnded(trigger, willDecelerate) {
   if (!active || !cardView) return;
   if (willDecelerate) {
-    // If predictive return already started fading in on WillEndDragging, do not cancel it; just verify later
+    // Keep predictive fade-in untouched while decelerating; verify once settled
     const token = ++homeDragToken;
     after(0.75, () => {
       if (!active || token !== homeDragToken) return;
-      predictiveShowUntilMs = 0;
       const stillMoving = homeScrollView && (
         (canCall(homeScrollView, "isDragging") && !!safeCall(homeScrollView, "isDragging")) ||
         (canCall(homeScrollView, "isDecelerating") && !!safeCall(homeScrollView, "isDecelerating"))
       );
       if (!stillMoving) {
+        predictiveShowUntilMs = 0;
         isHomeDragging = false;
         reconcileStaleOverlayFlags();
         applyCardPageVisibility("decel-settle", true);
       }
     });
+    return;
+  }
+
+  // Guard against mid-deceleration delegate/notification callbacks clobbering an active predictive fade-in
+  const stillDecelerating = homeScrollView && canCall(homeScrollView, "isDecelerating") && !!safeCall(homeScrollView, "isDecelerating");
+  if (stillDecelerating && Date.now() < predictiveShowUntilMs) {
     return;
   }
 
@@ -1056,13 +1082,17 @@ function onHomeDragEnded(trigger, willDecelerate) {
 
 function onPageIndexChanged(trigger) {
   if (!active || !cardView) return;
+  // Do not interrupt an in-flight predictive Page 1 fade-in while contentOffset is still sliding
+  if (Date.now() < predictiveShowUntilMs) {
+    applyCardPageVisibility(trigger, true);
+    return;
+  }
   isHomeDragging = false;
-  predictiveShowUntilMs = 0;
   homeDragToken++;
   reconcileStaleOverlayFlags();
   applyCardPageVisibility(trigger, true);
   after(0.06, () => {
-    if (!active || isHomeDragging) return;
+    if (!active || isHomeDragging || Date.now() < predictiveShowUntilMs) return;
     reconcileStaleOverlayFlags();
     applyCardPageVisibility(trigger + "+settle", true);
   });
@@ -1388,8 +1418,10 @@ function applyMediaInfo(info, apiName, mcHint) {
     if (nextTrackKey && nextTrackKey !== eqAppliedTrackKey) {
       eqAppliedTrackKey = nextTrackKey;
       eqTrackSeed = hashString(nextTrackKey);
-      eqStep = 0;
-      eqEnergy = 0.58;
+      if (eqAnimating) {
+        // Re-apply track-seeded phase offsets smoothly on song change
+        eqAnimating = false;
+      }
     }
     updateAutoHideState("media-update", true);
     log("[UI] Media UI & equalizer update complete");
@@ -2578,14 +2610,22 @@ function applyMicroTextShadow(view, enabled) {
   });
 }
 
-// Refined 0.5pt Liquid Glass specular rim:
-// Luminous along top edge & upper corners (alpha 0.26 -> 0.14), tapering softly to 0.04 at bottom
-// so clear glass maintains crisp definition against bright & dark wallpapers without a heavy box outline.
+// Refined 0.5pt Liquid Glass specular rim hosted INSIDE rimOverlayView (child of glassBody).
+// Keeping the rim inside the unified content hierarchy with allowsGroupOpacity=true ensures
+// glass backdrop, rim, shadow, and text fade as ONE atomic group (zero outline flash!).
 function updateSpecularRim(w, h, cornerRadius, choice) {
   if (!glassBody) return;
   const glassLayer = safeCall(glassBody, "layer");
-  if (!glassLayer) return;
-  safeCall(glassLayer, "setBorderWidth:", 0);
+  if (glassLayer) safeCall(glassLayer, "setBorderWidth:", 0);
+
+  const rimHost = rimOverlayView || glassBody;
+  const rimHostLayer = safeCall(rimHost, "layer");
+  if (!rimHostLayer) return;
+
+  if (rimOverlayView) {
+    safeCall(rimOverlayView, "setFrame:", [0, 0, w, h]);
+    safeCall(rimHostLayer, "setCornerRadius:", cornerRadius);
+  }
 
   const builtGradient = safe("specularRim", () => {
     const UIColor = safeClass("UIColor");
@@ -2617,8 +2657,8 @@ function updateSpecularRim(w, h, cornerRadius, choice) {
       safeCall(rimGradientLayer, "setStartPoint:", [0.5, 0.0]);
       safeCall(rimGradientLayer, "setEndPoint:", [0.5, 1.0]);
       safeCall(rimGradientLayer, "setLocations:", [0.0, 0.22, 0.62, 1.0]);
-      safeCall(rimGradientLayer, "setZPosition:", 999);
-      safeCall(glassLayer, "addSublayer:", rimGradientLayer);
+      safeCall(rimGradientLayer, "setZPosition:", 0);
+      safeCall(rimHostLayer, "addSublayer:", rimGradientLayer);
     }
 
     if (!rimMaskLayer) {
@@ -2644,7 +2684,7 @@ function updateSpecularRim(w, h, cornerRadius, choice) {
   }, false);
 
   if (!builtGradient) {
-    // Top-edge-only 0.5pt highlight fallback (no side/bottom box border)
+    // Top-edge-only 0.5pt highlight fallback hosted inside rimHost (never a 4-sided box)
     safe("rimTopFallback", () => {
       const UIColor = safeClass("UIColor");
       if (!UIColor) return;
@@ -2652,7 +2692,7 @@ function updateSpecularRim(w, h, cornerRadius, choice) {
         topHighlightView = safeAllocInit("UIView", "initWithFrame:", [0, 0, w, 0.5]);
         if (topHighlightView) {
           safeCall(topHighlightView, "setUserInteractionEnabled:", false);
-          safeCall(glassBody, "addSubview:", topHighlightView);
+          safeCall(rimHost, "addSubview:", topHighlightView);
         }
       }
       if (!topHighlightView) return;
@@ -2667,50 +2707,47 @@ function updateSpecularRim(w, h, cornerRadius, choice) {
   }
 }
 
-// ---------------- Organic Musical-Envelope 6-bar Equalizer (0% idle CPU, zero private MediaControls) ----------------
+// ---------------- Dynamic 120Hz GPU 6-bar Equalizer (CAKeyframeAnimation + CABasicAnimation fallback) ----------------
 function equalizerWidth() {
   return Math.ceil(UI.eqBarCount * UI.eqBarWidth + (UI.eqBarCount - 1) * UI.eqBarGap);
 }
 
-function stopEqualizerTimer() {
-  if (eqTimerStop) {
-    safe("stopEqTimer", () => eqTimerStop());
-    eqTimerStop = null;
+// Build a genuine native ObjC NSMutableArray<NSNumber *> so CAKeyframeAnimation always receives valid NSArray values
+function makeNSNumberArray(nums) {
+  const NSMutArr = safeClass("NSMutableArray");
+  if (NSMutArr && canCall(NSMutArr, "arrayWithCapacity:")) {
+    const arr = safeCall(NSMutArr, "arrayWithCapacity:", nums.length);
+    if (arr && canCall(arr, "addObject:")) {
+      for (let i = 0; i < nums.length; i++) {
+        const n = makeNSNumber(nums[i]);
+        if (n !== null && n !== undefined) safeCall(arr, "addObject:", n);
+      }
+      if (!canCall(arr, "count") || toSafeNumber(safeCall(arr, "count"), 0) === nums.length) {
+        return arr;
+      }
+    }
   }
+  return nums.map(v => makeNSNumber(v));
 }
 
-function eqRand(step, salt) {
-  let x = ((eqTrackSeed || 1337) ^ Math.imul(step + 1, 2654435761) ^ Math.imul(salt + 17, 2246822519)) >>> 0;
-  x ^= x >>> 13;
-  x = Math.imul(x, 1274126177) >>> 0;
-  x ^= x >>> 16;
-  return (x & 0xFFFF) / 65536;
-}
-
-function applyEqBarHeights(heights, duration, targetAlpha, animated) {
+function setEqBarsScale(scaleY, targetAlpha, animate) {
   if (!eqBars.length) return;
-  safe("eqApplyHeights", () => {
-    const UIV = animated ? safeClass("UIView") : null;
+  safe("eqScale", () => {
+    const UIV = animate ? safeClass("UIView") : null;
     const canUIAnim = !!(UIV && canCall(UIV, "beginAnimations:context:") &&
       canCall(UIV, "setAnimationDuration:") && canCall(UIV, "commitAnimations"));
     if (canUIAnim) {
       safeCall(UIV, "beginAnimations:context:", null, null);
-      safeCall(UIV, "setAnimationDuration:", duration);
+      safeCall(UIV, "setAnimationDuration:", UI.eqPauseAnimDuration);
       if (canCall(UIV, "setAnimationBeginsFromCurrentState:")) {
         safeCall(UIV, "setAnimationBeginsFromCurrentState:", true);
       }
-      if (canCall(UIV, "setAnimationCurve:")) {
-        safeCall(UIV, "setAnimationCurve:", 2); // UIViewAnimationCurveEaseOut (crisp attack, smooth settle)
-      }
     }
-    const cy = UI.eqHeight / 2;
+    const xf = [1, 0, 0, scaleY, 0, 0];
     for (let i = 0; i < eqBars.length; i++) {
       const bar = eqBars[i];
       if (!bar) continue;
-      const h = heights[i] !== undefined ? heights[i] : UI.eqDotHeight;
-      const cx = i * (UI.eqBarWidth + UI.eqBarGap) + UI.eqBarWidth / 2;
-      safeCall(bar, "setBounds:", [0, 0, UI.eqBarWidth, h]);
-      safeCall(bar, "setCenter:", [cx, cy]);
+      safeCall(bar, "setTransform:", xf);
     }
     if (eqContainer && typeof targetAlpha === "number") {
       safeCall(eqContainer, "setAlpha:", targetAlpha);
@@ -2721,85 +2758,80 @@ function applyEqBarHeights(heights, duration, targetAlpha, animated) {
   });
 }
 
-function setEqBarsToDots(animate) {
-  const dots = [];
-  for (let i = 0; i < UI.eqBarCount; i++) {
-    eqBarHeights[i] = UI.eqDotHeight;
-    dots.push(UI.eqDotHeight);
-  }
-  applyEqBarHeights(dots, UI.eqPauseAnimDuration, UI.eqAlphaPaused, animate);
-}
+function applyBarGPUAnimation(bar, spec, barIndex) {
+  const layer = safeCall(bar, "layer");
+  if (!layer || !canCall(layer, "addAnimation:forKey:")) return "";
 
-// One musical envelope step (~0.16s): models phrase accents, micro-breaths, band profiles, and neighbor wave coupling.
-function stepEqualizerEnvelope() {
-  if (!active || !eqAnimating || !mediaState.hasTrack || !mediaState.isPlaying || !isHomeScreenVisible() || isScrubbing) {
-    syncEqualizerState(false);
-    return;
-  }
+  const seed = (eqTrackSeed || 1337) + barIndex * 197;
+  // Subtle per-song tempo/phase variance while keeping the 6 coprime periods distinct
+  const tempoScale = 0.92 + ((seed % 17) / 100);
+  const duration = Number((spec.duration * tempoScale).toFixed(2));
+  const phase = Number((((spec.phase + ((seed >>> 3) % 100) / 100) % 1.0) * duration).toFixed(2));
 
-  const seed = eqTrackSeed || 1337;
-  const step = eqStep++;
-  const phraseLen = 12 + (seed % 7); // 12..18 steps (~1.9..2.9s per musical phrase)
-  const beatPos = step % phraseLen;
-  const halfBar = Math.floor(phraseLen / 2);
-  const phraseIndex = Math.floor(step / phraseLen);
+  // Primary: Native 120Hz GPU CAKeyframeAnimation on transform.scale.y (0.18..1.00 -> ~4pt..24pt)
+  const keyframeOk = safe("eqKeyframe", () => {
+    const CAKeyframe = safeClass("CAKeyframeAnimation");
+    if (!CAKeyframe || !canCall(CAKeyframe, "animationWithKeyPath:")) return false;
+    const anim = safeCall(CAKeyframe, "animationWithKeyPath:", "transform.scale.y");
+    if (!anim) return false;
 
-  // Macro intensity curve: alternates fuller choruses and gentler verses slowly
-  const macroWave = 0.72 + 0.28 * Math.sin(phraseIndex * 0.9 + (seed % 11));
-  const rBeat = eqRand(step, 1);
+    const nsVals = makeNSNumberArray(spec.values);
+    const nsTimes = makeNSNumberArray(spec.times);
+    if (!nsVals || !nsTimes) return false;
 
-  // Phrase envelope: strong downbeat attack, secondary mid-bar accent, brief quiet breath at phrase tail
-  let targetEnergy;
-  if (beatPos === 0) {
-    targetEnergy = (0.82 + rBeat * 0.18) * macroWave;
-  } else if (beatPos === halfBar) {
-    targetEnergy = (0.68 + rBeat * 0.24) * macroWave;
-  } else if (beatPos === phraseLen - 1 || (beatPos === halfBar - 1 && rBeat < 0.45)) {
-    // Brief quiet dip / breath before next phrase
-    targetEnergy = 0.18 + rBeat * 0.18;
-  } else if ((beatPos % 2) === 0) {
-    targetEnergy = (0.50 + rBeat * 0.34) * macroWave;
-  } else {
-    targetEnergy = (0.30 + rBeat * 0.38) * macroWave;
-  }
+    safeCall(anim, "setValues:", nsVals);
+    safeCall(anim, "setKeyTimes:", nsTimes);
+    safeCall(anim, "setDuration:", duration);
+    safeCall(anim, "setRepeatCount:", 1e20);
+    safeCall(anim, "setRemovedOnCompletion:", false);
+    safeCall(anim, "setTimeOffset:", phase);
+    safeCall(anim, "setCalculationMode:", "linear"); // crisp peaks with zero negative-scale overshoot
 
-  // Asymmetric attack / release on global musical energy
-  const envBlend = targetEnergy > eqEnergy ? 0.80 : 0.48;
-  eqEnergy = eqEnergy + (targetEnergy - eqEnergy) * envBlend;
+    const CAMTF = safeClass("CAMediaTimingFunction");
+    if (CAMTF) {
+      const ease = safeCall(CAMTF, "functionWithName:", "easeInEaseOut");
+      if (ease) safeCall(anim, "setTimingFunction:", ease);
+    }
 
-  // Per-band raw excitation with slow travelling wave across bars
-  const seedPhase = (seed % 628) / 100;
-  const waveSpeed = 0.46 + ((seed >>> 4) % 24) / 100;
-  const raw = [];
-  for (let i = 0; i < UI.eqBarCount; i++) {
-    const spec = UI.eqBarsSpec[i] || UI.eqBarsSpec[0];
-    const travel = 0.5 + 0.5 * Math.sin(step * waveSpeed + spec.phase + seedPhase);
-    const sparkle = eqRand(step, i + 10);
-    // Blend travelling wave + per-band transient + global phrase energy
-    const exc = Math.min(1.0, Math.max(0.05, eqEnergy * (0.45 + 0.35 * travel + 0.35 * sparkle) * spec.gain));
-    raw.push(exc);
-  }
+    safeCall(layer, "removeAnimationForKey:", EQ_ANIM_KEY);
+    safeCall(layer, "addAnimation:forKey:", anim, EQ_ANIM_KEY);
 
-  // 3-tap neighbor correlation so adjacent bars undulate together like a real FFT spectrum
-  const nextHeights = [];
-  let deltaSum = 0;
-  for (let i = 0; i < UI.eqBarCount; i++) {
-    const spec = UI.eqBarsSpec[i] || UI.eqBarsSpec[0];
-    const left = i > 0 ? raw[i - 1] : raw[i];
-    const right = i + 1 < UI.eqBarCount ? raw[i + 1] : raw[i];
-    const coupled = 0.60 * raw[i] + 0.20 * left + 0.20 * right;
-    const goalH = spec.minH + coupled * (spec.maxH - spec.minH);
-    const prevH = eqBarHeights[i] !== undefined ? eqBarHeights[i] : UI.eqDotHeight;
-    // Fast attack upward, smooth musical release downward
-    const blend = goalH > prevH ? 0.84 : 0.56;
-    const h = Number((prevH + (goalH - prevH) * blend).toFixed(2));
-    deltaSum += (h - prevH);
-    eqBarHeights[i] = h;
-    nextHeights.push(h);
-  }
+    // Runtime verification: confirm CoreAnimation accepted & attached the keyframe animation
+    if (canCall(layer, "animationForKey:")) {
+      return !!safeCall(layer, "animationForKey:", EQ_ANIM_KEY);
+    }
+    return true;
+  }, false);
 
-  const dur = deltaSum >= 0 ? UI.eqAttackDuration : UI.eqReleaseDuration;
-  applyEqBarHeights(nextHeights, dur, UI.eqAlphaPlaying, true);
+  if (keyframeOk) return "keyframe";
+
+  // Fallback: High-contrast CABasicAnimation on transform.scale.y (0.18 -> 1.00) with distinct coprime periods
+  const basicOk = safe("eqBasicFallback", () => {
+    const CABasic = safeClass("CABasicAnimation");
+    if (!CABasic || !canCall(CABasic, "animationWithKeyPath:")) return false;
+    const anim = safeCall(CABasic, "animationWithKeyPath:", "transform.scale.y");
+    if (!anim) return false;
+
+    safeCall(anim, "setFromValue:", makeNSNumber(0.18));
+    safeCall(anim, "setToValue:", makeNSNumber(1.00));
+    safeCall(anim, "setDuration:", Number((duration * 0.52).toFixed(2)));
+    safeCall(anim, "setAutoreverses:", true);
+    safeCall(anim, "setRepeatCount:", 1e20);
+    safeCall(anim, "setRemovedOnCompletion:", false);
+    safeCall(anim, "setTimeOffset:", phase);
+
+    const CAMTF = safeClass("CAMediaTimingFunction");
+    if (CAMTF) {
+      const ease = safeCall(CAMTF, "functionWithName:", "easeInEaseOut");
+      if (ease) safeCall(anim, "setTimingFunction:", ease);
+    }
+
+    safeCall(layer, "removeAnimationForKey:", EQ_ANIM_KEY);
+    safeCall(layer, "addAnimation:forKey:", anim, EQ_ANIM_KEY);
+    return true;
+  }, false);
+
+  return basicOk ? "basic" : "";
 }
 
 function syncEqualizerState(shouldAnimate) {
@@ -2808,26 +2840,39 @@ function syncEqualizerState(shouldAnimate) {
   if (want === eqAnimating) return;
 
   if (want) {
+    let keyframeCount = 0;
+    let basicCount = 0;
+    safe("eqStart", () => {
+      setEqBarsScale(UI.eqPlayingRestScaleY, UI.eqAlphaPlaying, false);
+      for (let i = 0; i < eqBars.length; i++) {
+        const bar = eqBars[i];
+        const spec = UI.eqBarsSpec[i] || UI.eqBarsSpec[0];
+        const mode = bar ? applyBarGPUAnimation(bar, spec, i) : "";
+        if (mode === "keyframe") keyframeCount++;
+        else if (mode === "basic") basicCount++;
+      }
+      if (eqContainer) safeCall(eqContainer, "setAlpha:", UI.eqAlphaPlaying);
+    });
     eqAnimating = true;
-    // Clear any stale layer animations before driving smooth envelope updates
-    safe("eqClearLayers", () => {
+    const total = keyframeCount + basicCount;
+    if (total > 0) {
+      const label = keyframeCount === total ? "CAKeyframeAnimation"
+        : (basicCount === total ? "CABasicAnimation" : ("mixed(" + keyframeCount + "kf/" + basicCount + "basic)"));
+      log("Equalizer active: " + label + " (" + total + "/" + eqBars.length + " bars, 120Hz GPU)");
+    } else {
+      log("WARN: CoreAnimation equalizer unavailable; using static 6-bar fallback");
+    }
+  } else {
+    eqAnimating = false;
+    safe("eqStop", () => {
       for (const bar of eqBars) {
         if (!bar) continue;
         const layer = safeCall(bar, "layer");
         if (layer) safeCall(layer, "removeAnimationForKey:", EQ_ANIM_KEY);
       }
+      // Smoothly collapse to ~3pt resting dots when paused/hidden
+      setEqBarsScale(UI.eqPausedScaleY, UI.eqAlphaPaused, true);
     });
-    // Immediate first beat so waveform wakes up right away on play
-    stepEqualizerEnvelope();
-    stopEqualizerTimer();
-    eqTimerStop = every(UI.eqTickInterval, () => stepEqualizerEnvelope());
-  } else {
-    eqAnimating = false;
-    stopEqualizerTimer();
-    // When paused or stopped, collapse smoothly to native 3pt resting dots
-    if (!mediaState.isPlaying || !mediaState.hasTrack) {
-      setEqBarsToDots(true);
-    }
   }
 }
 
@@ -3252,6 +3297,11 @@ function buildCard(frame) {
   safeCall(card, "setClipsToBounds:", false); // allow soft outer drop shadow
   safeCall(card, "setUserInteractionEnabled:", true);
   safeCall(card, "setAutoresizingMask:", 2 | 8); // FlexibleWidth | FlexibleTopMargin
+  const cardLayer = safeCall(card, "layer");
+  if (cardLayer) {
+    // Composite glass, rim, shadow, and content as ONE unified group during alpha fades (prevents border flash!)
+    safeCall(cardLayer, "setAllowsGroupOpacity:", true);
+  }
 
   const UIColor = safeClass("UIColor");
   const clearColor = UIColor ? safeCall(UIColor, "clearColor") : null;
@@ -3269,6 +3319,7 @@ function buildCard(frame) {
     safeCall(bodyLayer, "setMasksToBounds:", true);
     safeCall(bodyLayer, "setCornerRadius:", cornerRadius);
     safeCall(bodyLayer, "setCornerCurve:", "continuous");
+    safeCall(bodyLayer, "setAllowsGroupOpacity:", true);
   }
   safeCall(card, "addSubview:", body);
 
@@ -3293,12 +3344,29 @@ function buildCard(frame) {
     if (fallbackBg) safeCall(body, "setBackgroundColor:", fallbackBg);
   }
 
-  // 1c. Ultra-light dark glass scrim (preserves translucency)
+  // 1c. Ultra-light glass scrim (clear on Liquid Glass)
   const scrim = safeAllocInit("UIView", "initWithFrame:", [0, 0, w, h]);
   if (scrim) {
     safeCall(scrim, "setAutoresizingMask:", 2 | 16);
     safeCall(scrim, "setUserInteractionEnabled:", false);
     safeCall(body, "addSubview:", scrim);
+  }
+
+  // 1d. Unified rim overlay view inside glassBody (fades atomically with glass & content)
+  const rimOverlay = safeAllocInit("UIView", "initWithFrame:", [0, 0, w, h]);
+  if (rimOverlay) {
+    safeCall(rimOverlay, "setClipsToBounds:", true);
+    safeCall(rimOverlay, "setUserInteractionEnabled:", false);
+    safeCall(rimOverlay, "setAutoresizingMask:", 2 | 16);
+    if (clearColor) safeCall(rimOverlay, "setBackgroundColor:", clearColor);
+    const rl = safeCall(rimOverlay, "layer");
+    if (rl) {
+      safeCall(rl, "setMasksToBounds:", true);
+      safeCall(rl, "setCornerRadius:", cornerRadius);
+      safeCall(rl, "setCornerCurve:", "continuous");
+      safeCall(rl, "setAllowsGroupOpacity:", true);
+    }
+    safeCall(body, "addSubview:", rimOverlay);
   }
 
   const UIFont = safeClass("UIFont");
@@ -3358,27 +3426,31 @@ function buildCard(frame) {
     safeCall(body, "addSubview:", aLbl);
   }
 
-  // 4. Delicate 6-bar GPU CoreAnimation equalizer (top-right)
+  // 4. Dynamic 120Hz GPU 6-bar Equalizer (26pt tall container, 24pt full-height base capsule bars scaled symmetrically)
   const eqW = equalizerWidth();
   const eqHost = safeAllocInit("UIView", "initWithFrame:", [0, 0, eqW, UI.eqHeight]);
   const builtBars = [];
   if (eqHost) {
+    safeCall(eqHost, "setClipsToBounds:", false);
     safeCall(eqHost, "setUserInteractionEnabled:", false);
     safeCall(eqHost, "setAlpha:", UI.eqAlphaPaused);
     if (clearColor) safeCall(eqHost, "setBackgroundColor:", clearColor);
     const cy = UI.eqHeight / 2;
+    const pausedXf = [1, 0, 0, UI.eqPausedScaleY, 0, 0];
     for (let i = 0; i < UI.eqBarCount; i++) {
       const cx = i * (UI.eqBarWidth + UI.eqBarGap) + UI.eqBarWidth / 2;
-      const bar = safeAllocInit("UIView", "initWithFrame:", [0, 0, UI.eqBarWidth, UI.eqDotHeight]);
+      const bar = safeAllocInit("UIView", "initWithFrame:", [0, 0, UI.eqBarWidth, UI.eqBaseHeight]);
       if (!bar) continue;
-      safeCall(bar, "setBounds:", [0, 0, UI.eqBarWidth, UI.eqDotHeight]);
+      safeCall(bar, "setBounds:", [0, 0, UI.eqBarWidth, UI.eqBaseHeight]);
       safeCall(bar, "setCenter:", [cx, cy]);
       safeCall(bar, "setUserInteractionEnabled:", false);
       const bl = safeCall(bar, "layer");
       if (bl) {
+        safeCall(bl, "setAnchorPoint:", [0.5, 0.5]);
         safeCall(bl, "setCornerRadius:", UI.eqBarWidth / 2);
         safeCall(bl, "setMasksToBounds:", true);
       }
+      safeCall(bar, "setTransform:", pausedXf);
       safeCall(eqHost, "addSubview:", bar);
       builtBars.push(bar);
     }
@@ -3455,6 +3527,7 @@ function buildCard(frame) {
   ambientArtView = amb;
   blurView = bv;
   scrimView = scrim;
+  rimOverlayView = rimOverlay;
   rimGradientLayer = null;
   rimMaskLayer = null;
   topHighlightView = null;
@@ -3592,6 +3665,7 @@ function detach(reason) {
     blurView = null;
     activeMaterialKind = "none";
     scrimView = null;
+    rimOverlayView = null;
     rimGradientLayer = null;
     rimMaskLayer = null;
     topHighlightView = null;
@@ -3602,10 +3676,6 @@ function detach(reason) {
     eqContainer = null;
     eqBars = [];
     eqAnimating = false;
-    stopEqualizerTimer();
-    eqStep = 0;
-    eqEnergy = 0.45;
-    eqBarHeights = [3.0, 3.0, 3.0, 3.0, 3.0, 3.0];
     eqAppliedTrackKey = "";
     elapsedLabel = null;
     remainingLabel = null;
