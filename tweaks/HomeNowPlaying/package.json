@@ -1,7 +1,7 @@
 {
   "id": "com.kzlooo.homenowplaying",
   "name": "HomeNowPlaying",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "author": "kzlOOO",
   "section": "Home Screen",
   "description": "Native iOS 27 Liquid Glass Now Playing card with reliable multi-API track skip, interactive scrubbable progress bar, organic 6-bar equalizer, and auto-hide.",
@@ -67,7 +67,7 @@
     },
     {
       "key": "note1",
-      "title": "v0.4.4: Multi-API prev/next skip (SBMediaController/MediaRemote/MPMusicPlayer), native UIGlassEffect/MTMaterialView Liquid Glass, and tap/drag seekable progress bar.",
+      "title": "v0.4.5: Instant low-frequency scroll/page/folder/overlay visibility hooks (zero per-frame overhead) and snappy 0.11s/0.15s current-state fades.",
       "kind": "note"
     }
   ]

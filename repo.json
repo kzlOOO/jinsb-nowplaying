@@ -5,12 +5,12 @@
     {
       "id": "com.kzlooo.homenowplaying",
       "name": "HomeNowPlaying",
-      "version": "0.4.4",
+      "version": "0.4.5",
       "author": "kzlOOO",
       "description": "Native iOS 27 Liquid Glass Now Playing card with reliable multi-API track skip, interactive scrubbable progress bar, organic 6-bar equalizer, and auto-hide.",
       "section": "Home Screen",
-      "file": "packages/com.kzlooo.homenowplaying-0.4.4.json",
-      "sha256": "942f3e397d9568b8b967c33d4fe47cd4e58fa1327d656200f31331b343d16a86"
+      "file": "packages/com.kzlooo.homenowplaying-0.4.5.json",
+      "sha256": "67d8a20f5bf4a7705e8c915822920071970fb656354e32db5ceeb74f378d4904"
     }
   ]
 }

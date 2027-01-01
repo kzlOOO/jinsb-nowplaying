@@ -1,4 +1,4 @@
-// HomeNowPlaying (v0.4.4) for jinsb
+// HomeNowPlaying (v0.4.5) for jinsb
 // Target: iPhone 17 Pro / iOS 27.2.1 (SpringBoard Home Screen Page 1 dock area)
 // Native iOS 27 Liquid Glass Now Playing card:
 //   - Attached directly to SBRootFolderView for guaranteed button & scrub bar hit-testing
@@ -6,10 +6,10 @@
 //   - Multi-tier track skip (SBMediaController internal cmd -> MediaRemote -> MPMusicPlayerController) + idle guard
 //   - Interactive tap & drag scrubbable progress bar with live expansion animation & safe seek
 //   - Safe GPU CABasicAnimation 6-bar equalizer with organic phrase variation
-//   - Zero per-frame scroll hooks + flicker-free cached visibility + configurable Auto-Hide
+//   - Instant low-frequency scroll/page/folder/overlay hooks (zero per-frame hooks) + snappy current-state fades
 // Compatible with both resident mode (resident.js) and bridge mode (Script.m).
 
-const VERSION = "0.4.4";
+const VERSION = "0.4.5";
 const TAG = 0x484E50;          // "HNP" (4738640)
 const BTN_PREV_TAG = 0x484E51;
 const BTN_TOGGLE_TAG = 0x484E52;
@@ -132,8 +132,9 @@ const UI = {
   buttonSpringStiffness: 380.0,
   buttonSpringDamping: 18.0,
 
-  // Visibility fade & Auto-Hide defaults
-  fadeAnimationDuration: 0.20,
+  // Snappy visibility fade durations & Auto-Hide defaults
+  fadeOutDuration: 0.11,       // crisp 110ms fade-out on drag start / folder open / overlay
+  fadeInDuration: 0.15,        // snappy 150ms fade-in on landing back on Page 1
   defaultAutoHideMinutes: 3    // 0 = disabled
 };
 
@@ -209,11 +210,16 @@ let lastTrackY = 0;
 // Visibility / overlay tracking (Page 1 only, cached to prevent flicker)
 let isCardVisible = true;
 let lastVisibilityLogKey = "";
+let isHomeDragging = false;
+let homeDragToken = 0;
 let scrollNotifTargetBound = false;
+let scrollDelegateLogged = false;
+const installedHookKeys = new Set();
 const overlayFlags = {
   today: false,
   library: false,
-  spotlight: false
+  spotlight: false,
+  folder: false
 };
 let detectedProbesLogged = false;
 
@@ -636,6 +642,11 @@ function computePage1X(rfv, sv) {
 // Returns { visible: boolean, reason: string } describing whether card should be shown on Page 1.
 function evaluateHomePage1State() {
   return safe("evalPage1", () => {
+    // 0. Immediate hide during active Home Screen horizontal page drag
+    if (isHomeDragging) {
+      return { visible: false, reason: "scroll:dragging" };
+    }
+
     const ic = getIconController();
     const im = getIconManager();
     const rfc = getRootFolderController();
@@ -748,6 +759,9 @@ function evaluateHomePage1State() {
     if (rfc && canCall(rfc, "hasOpenFolder") && safeCall(rfc, "hasOpenFolder")) {
       return { visible: false, reason: "folder:SBRootFolderController" };
     }
+    if (overlayFlags.folder) {
+      return { visible: false, reason: "folder:hookFlag" };
+    }
 
     // 5. Scroll position & page index check (read-only; evaluated at low-frequency events only)
     if (homeScrollView) {
@@ -856,12 +870,19 @@ function applyCardPageVisibility(trigger, animated) {
     isCardVisible = shouldShow;
     safeCall(cardView, "setUserInteractionEnabled:", shouldShow);
 
+    const fadeDur = shouldShow ? UI.fadeInDuration : UI.fadeOutDuration;
     const UIV = animated ? safeClass("UIView") : null;
     const canAnim = !!(UIV && canCall(UIV, "beginAnimations:context:") &&
       canCall(UIV, "setAnimationDuration:") && canCall(UIV, "commitAnimations"));
     if (canAnim) {
       safeCall(UIV, "beginAnimations:context:", null, null);
-      safeCall(UIV, "setAnimationDuration:", UI.fadeAnimationDuration);
+      safeCall(UIV, "setAnimationDuration:", fadeDur);
+      if (canCall(UIV, "setAnimationBeginsFromCurrentState:")) {
+        safeCall(UIV, "setAnimationBeginsFromCurrentState:", true);
+      }
+      if (canCall(UIV, "setAnimationCurve:")) {
+        safeCall(UIV, "setAnimationCurve:", 2); // UIViewAnimationCurveEaseOut
+      }
     }
     safeCall(cardView, "setAlpha:", shouldShow ? 1.0 : 0.0);
     if (canAnim) safeCall(UIV, "commitAnimations");
@@ -880,9 +901,96 @@ function applyCardPageVisibility(trigger, animated) {
   });
 }
 
-// Clear potentially stale hook flags after interactive swipe cancellation
+// Target identity helpers (strictly match Home Screen page scrollView / rootFolderView only)
+function isTargetHomeScrollView(sv) {
+  if (!sv || !homeScrollView || isScrubbing) return false;
+  return safe("isTargetHomeSV", () => {
+    if (sv === homeScrollView) return true;
+    if (canCall(sv, "isEqual:")) return !!safeCall(sv, "isEqual:", homeScrollView);
+    return false;
+  }, false);
+}
+
+function isTargetRootFolder(obj) {
+  if (!obj || !rootFolderView) return false;
+  return safe("isTargetRootFolder", () => {
+    if (obj === rootFolderView) return true;
+    if (canCall(obj, "isEqual:")) return !!safeCall(obj, "isEqual:", rootFolderView);
+    return false;
+  }, false);
+}
+
+// Discrete Home Screen scroll / page transition handlers (1-shot per gesture; ZERO per-frame work)
+function onHomeDragBegan(trigger) {
+  if (!active || !cardView || isScrubbing) return;
+  const token = ++homeDragToken;
+  isHomeDragging = true;
+  applyCardPageVisibility(trigger, true);
+
+  // Watchdog: clear dragging state if gesture was cancelled by system overlay without end callback
+  after(2.5, () => {
+    if (!active || token !== homeDragToken || !isHomeDragging) return;
+    const stillMoving = homeScrollView && (
+      (canCall(homeScrollView, "isDragging") && !!safeCall(homeScrollView, "isDragging")) ||
+      (canCall(homeScrollView, "isDecelerating") && !!safeCall(homeScrollView, "isDecelerating"))
+    );
+    if (!stillMoving) {
+      isHomeDragging = false;
+      reconcileStaleOverlayFlags();
+      applyCardPageVisibility("drag-watchdog", true);
+    }
+  });
+}
+
+function onHomeDragEnded(trigger, willDecelerate) {
+  if (!active || !cardView) return;
+  if (willDecelerate) {
+    const token = ++homeDragToken;
+    // Safety fallback if momentum ends without firing DidEndDecelerating (e.g. rubber-band bounce)
+    after(0.75, () => {
+      if (!active || token !== homeDragToken || !isHomeDragging) return;
+      const stillMoving = homeScrollView && (
+        (canCall(homeScrollView, "isDragging") && !!safeCall(homeScrollView, "isDragging")) ||
+        (canCall(homeScrollView, "isDecelerating") && !!safeCall(homeScrollView, "isDecelerating"))
+      );
+      if (!stillMoving) {
+        isHomeDragging = false;
+        reconcileStaleOverlayFlags();
+        applyCardPageVisibility("decel-settle", true);
+      }
+    });
+    return;
+  }
+
+  isHomeDragging = false;
+  homeDragToken++;
+  reconcileStaleOverlayFlags();
+  applyCardPageVisibility(trigger, true);
+}
+
+function onPageIndexChanged(trigger) {
+  if (!active || !cardView) return;
+  isHomeDragging = false;
+  homeDragToken++;
+  reconcileStaleOverlayFlags();
+  applyCardPageVisibility(trigger, true);
+  after(0.06, () => {
+    if (!active || isHomeDragging) return;
+    reconcileStaleOverlayFlags();
+    applyCardPageVisibility(trigger + "+settle", true);
+  });
+}
+
+// Clear potentially stale hook flags after interactive swipe cancellation or folder close
 function reconcileStaleOverlayFlags() {
   safe("reconcileFlags", () => {
+    if (isHomeDragging && homeScrollView) {
+      const dragging = canCall(homeScrollView, "isDragging") && !!safeCall(homeScrollView, "isDragging");
+      const decel = canCall(homeScrollView, "isDecelerating") && !!safeCall(homeScrollView, "isDecelerating");
+      if (!dragging && !decel) {
+        isHomeDragging = false;
+      }
+    }
     if (overlayFlags.today) {
       const ic = getIconController();
       const rfc = getRootFolderController();
@@ -912,6 +1020,15 @@ function reconcileStaleOverlayFlags() {
         (rfc && canCall(rfc, "isSearchVisible") && !!safeCall(rfc, "isSearchVisible")) ||
         /^spotlight:/.test(checkVisibleOverlayWindows());
       if (!liveSpot) overlayFlags.spotlight = false;
+    }
+    if (overlayFlags.folder) {
+      const im = getIconManager();
+      const rfc = getRootFolderController();
+      const liveFolder =
+        (im && ((canCall(im, "hasOpenFolder") && !!safeCall(im, "hasOpenFolder")) ||
+                (canCall(im, "isFolderOpen") && !!safeCall(im, "isFolderOpen")))) ||
+        (rfc && canCall(rfc, "hasOpenFolder") && !!safeCall(rfc, "hasOpenFolder"));
+      if (!liveFolder) overlayFlags.folder = false;
     }
   });
 }
@@ -1612,10 +1729,18 @@ function ensureActionTarget() {
         "hnp_scrub:": ["v24@0:8@16", (self, orig, gesture) => handleScrubGesture(gesture)],
         "hnp_scrubTap:": ["v24@0:8@16", (self, orig, gesture) => handleScrubTap(gesture)],
         "hnp_mediaChanged:": ["v24@0:8@16", () => scheduleMediaRefresh(0.15, "notif")],
+        "hnp_scrollBegin:": ["v24@0:8@16", () => {
+          if (!active || isScrubbing) return;
+          onHomeDragBegan("notif:scrollBegin");
+        }],
+        "hnp_scrollEndDrag:": ["v24@0:8@16", () => {
+          if (!active) return;
+          const isDecel = !!(homeScrollView && canCall(homeScrollView, "isDecelerating") && safeCall(homeScrollView, "isDecelerating"));
+          onHomeDragEnded("notif:scrollEndDrag", isDecel);
+        }],
         "hnp_scrollEvent:": ["v24@0:8@16", () => {
           if (!active) return;
-          reconcileStaleOverlayFlags();
-          applyCardPageVisibility("scroll-notif", true);
+          onHomeDragEnded("notif:scrollEnd", false);
         }]
       });
       if (TargetCls && canCall(TargetCls, "alloc")) {
@@ -1675,31 +1800,40 @@ function registerObserversAndHooks() {
     });
   }
 
-  // Bind end-of-scroll notifications ONLY (no per-frame or start-of-drag flicker/lag)
+  // Bind 1-shot scroll start/end notifications on homeScrollView only (ZERO per-frame notifications)
   if (target && homeScrollView && !scrollNotifTargetBound) {
     safe("registerScrollNotifs", () => {
       const NC = safeClass("NSNotificationCenter");
       const nc = NC ? safeCall(NC, "defaultCenter") : null;
       if (!nc) return;
-      const scrollNames = [
-        "_UIScrollViewDidEndDraggingNotification",
-        "_UIScrollViewDidEndDeceleratingNotification",
-        "_UIScrollViewAnimationEndedNotification"
-      ];
-      for (const n of scrollNames) {
-        safeCall(nc, "addObserver:selector:name:object:", target, "hnp_scrollEvent:", n, homeScrollView);
-      }
+      safeCall(nc, "addObserver:selector:name:object:", target, "hnp_scrollBegin:", "_UIScrollViewWillBeginDraggingNotification", homeScrollView);
+      safeCall(nc, "addObserver:selector:name:object:", target, "hnp_scrollEndDrag:", "_UIScrollViewDidEndDraggingNotification", homeScrollView);
+      safeCall(nc, "addObserver:selector:name:object:", target, "hnp_scrollEvent:", "_UIScrollViewDidEndDeceleratingNotification", homeScrollView);
+      safeCall(nc, "addObserver:selector:name:object:", target, "hnp_scrollEvent:", "_UIScrollViewAnimationEndedNotification", homeScrollView);
       scrollNotifTargetBound = true;
     });
   }
 
-  if (!hooksInstalled && typeof hook === "function") {
-    hooksInstalled = true;
-    const hooked = [];
+  if (typeof hook === "function") {
+    const svCls = homeScrollView ? classNameOf(homeScrollView) : "";
+    const svDel = (homeScrollView && canCall(homeScrollView, "delegate")) ? safeCall(homeScrollView, "delegate") : null;
+    const delCls = svDel ? classNameOf(svDel) : "";
+    if (!scrollDelegateLogged && (svCls || delCls)) {
+      scrollDelegateLogged = true;
+      log("Home scroll target: scrollView=" + (svCls || "<none>") + ", delegate=" + (delCls || "<none>"));
+    }
+
+    const newlyHooked = [];
     const tryHook = (clsName, sel, fn) => {
-      safe("hook:" + clsName + "." + sel, () => {
+      if (!clsName || clsName.charAt(0) === "<") return;
+      const key = clsName + "." + sel;
+      if (installedHookKeys.has(key)) return;
+      safe("hook:" + key, () => {
         if (!safeClass(clsName)) return;
-        if (hook(clsName, sel, fn)) hooked.push(clsName + "." + sel);
+        if (hook(clsName, sel, fn)) {
+          installedHookKeys.add(key);
+          newlyHooked.push(key);
+        }
       });
     };
 
@@ -1718,6 +1852,7 @@ function registerObserversAndHooks() {
       orig();
       if (active) {
         displayOff = false;
+        isHomeDragging = false;
         reconcileStaleOverlayFlags();
         applyCardPageVisibility("home-appear", false);
         scheduleMediaRefresh(0.1, "home-appear");
@@ -1729,44 +1864,179 @@ function registerObserversAndHooks() {
       syncEqualizerState(false);
     });
 
-    // Low-frequency end-of-scroll & page-change hooks ONLY (NO scrollViewDidScroll: per-frame hook!)
-    tryHook("SBRootFolderView", "scrollViewDidEndDecelerating:", (self, orig) => {
-      orig();
-      if (!active || !cardView) return;
-      reconcileStaleOverlayFlags();
-      applyCardPageVisibility("scroll-end", true);
-    });
-    tryHook("SBRootFolderView", "scrollViewDidEndDragging:willDecelerate:", (self, orig, sv, decel) => {
-      orig();
-      if (!active || !cardView || decel) return;
-      reconcileStaleOverlayFlags();
-      applyCardPageVisibility("drag-end", true);
-    });
-    tryHook("SBRootFolderView", "scrollViewDidEndScrollingAnimation:", (self, orig) => {
-      orig();
-      if (!active || !cardView) return;
-      reconcileStaleOverlayFlags();
-      applyCardPageVisibility("scroll-anim-end", true);
-    });
-    tryHook("SBRootFolderView", "setCurrentPageIndex:animated:", (self, orig) => {
-      orig();
-      if (!active || !cardView) return;
-      after(0.05, () => {
-        if (active) applyCardPageVisibility("page-index", true);
+    // 1. ScrollView-level 1-shot hooks on SBIconScrollView (NO per-frame scrollViewDidScroll:!)
+    // Strictly filtered to homeScrollView via isTargetHomeScrollView(self) so scrub bar & folders never interfere.
+    const scrollViewClasses = [];
+    for (const c of [svCls, "SBIconScrollView"]) {
+      if (c && c.charAt(0) !== "<" && !scrollViewClasses.includes(c)) scrollViewClasses.push(c);
+    }
+    for (const c of scrollViewClasses) {
+      tryHook(c, "_bs_willBeginScrolling", (self, orig) => {
+        orig();
+        if (isTargetHomeScrollView(self)) onHomeDragBegan(c + "._bs_willBeginScrolling");
       });
-    });
+      tryHook(c, "_bs_didEndScrolling", (self, orig) => {
+        orig();
+        if (isTargetHomeScrollView(self)) onHomeDragEnded(c + "._bs_didEndScrolling", false);
+      });
+      tryHook(c, "_scrollViewWillBeginDragging", (self, orig) => {
+        orig();
+        if (isTargetHomeScrollView(self)) onHomeDragBegan(c + "._scrollViewWillBeginDragging");
+      });
+      tryHook(c, "_scrollViewDidEndDraggingForDelegateWithDeceleration:", (self, orig, decel) => {
+        orig();
+        if (isTargetHomeScrollView(self)) onHomeDragEnded(c + "._scrollViewDidEndDragging", !!decel);
+      });
+      tryHook(c, "_scrollViewDidEndDeceleratingForDelegate", (self, orig) => {
+        orig();
+        if (isTargetHomeScrollView(self)) onHomeDragEnded(c + "._scrollViewDidEndDecelerating", false);
+      });
+      tryHook(c, "_scrollViewAnimationEnded:finished:", (self, orig) => {
+        orig();
+        if (isTargetHomeScrollView(self)) onHomeDragEnded(c + "._scrollViewAnimationEnded", false);
+      });
+    }
 
-    // Discrete Today View overlay hooks (no per-frame progress hooks)
-    tryHook("SBTodayViewController", "viewWillAppear:", (self, orig) => {
-      orig();
-      overlayFlags.today = true;
-      if (active) applyCardPageVisibility("SBTodayViewController.viewWillAppear", true);
-    });
-    tryHook("SBTodayViewController", "viewDidDisappear:", (self, orig) => {
-      orig();
-      overlayFlags.today = false;
-      if (active) applyCardPageVisibility("SBTodayViewController.viewDidDisappear", true);
-    });
+    // 2. Delegate scroll & page-index 1-shot hooks on live delegate + SBRootFolderView + SBFolderView
+    const delegateClasses = [];
+    for (const c of [delCls, "SBRootFolderView", "SBFolderView", "SBRootFolderController"]) {
+      if (c && c.charAt(0) !== "<" && !delegateClasses.includes(c)) delegateClasses.push(c);
+    }
+    for (const c of delegateClasses) {
+      tryHook(c, "scrollViewWillBeginDragging:", (self, orig, sv) => {
+        orig();
+        if (isTargetHomeScrollView(sv)) onHomeDragBegan(c + ".scrollViewWillBeginDragging:");
+      });
+      tryHook(c, "scrollViewDidEndDragging:willDecelerate:", (self, orig, sv, decel) => {
+        orig();
+        if (isTargetHomeScrollView(sv)) onHomeDragEnded(c + ".scrollViewDidEndDragging:", !!decel);
+      });
+      tryHook(c, "scrollViewDidEndDecelerating:", (self, orig, sv) => {
+        orig();
+        if (isTargetHomeScrollView(sv)) onHomeDragEnded(c + ".scrollViewDidEndDecelerating:", false);
+      });
+      tryHook(c, "scrollViewDidEndScrollingAnimation:", (self, orig, sv) => {
+        orig();
+        if (isTargetHomeScrollView(sv)) onHomeDragEnded(c + ".scrollViewDidEndScrollingAnimation:", false);
+      });
+      tryHook(c, "setCurrentPageIndex:animated:", (self, orig) => {
+        orig();
+        if (isTargetRootFolder(self) || isKindOf(self, "SBRootFolderController")) {
+          onPageIndexChanged(c + ".setCurrentPageIndex:animated:");
+        }
+      });
+      tryHook(c, "setCurrentPageIndex:animated:completion:", (self, orig) => {
+        orig();
+        if (isTargetRootFolder(self) || isKindOf(self, "SBRootFolderController")) {
+          onPageIndexChanged(c + ".setCurrentPageIndex:animated:completion:");
+        }
+      });
+      tryHook(c, "_currentPageIndexDidChange", (self, orig) => {
+        orig();
+        if (isTargetRootFolder(self) || isKindOf(self, "SBRootFolderController")) {
+          onPageIndexChanged(c + "._currentPageIndexDidChange");
+        }
+      });
+      tryHook(c, "currentPageIndexDidChange", (self, orig) => {
+        orig();
+        if (isTargetRootFolder(self) || isKindOf(self, "SBRootFolderController")) {
+          onPageIndexChanged(c + ".currentPageIndexDidChange");
+        }
+      });
+    }
+
+    // 3. Instant Folder open / close hooks
+    const onFolderOpen = (trig) => {
+      overlayFlags.folder = true;
+      if (active) applyCardPageVisibility(trig, true);
+    };
+    const onFolderClose = (trig) => {
+      overlayFlags.folder = false;
+      if (!active) return;
+      reconcileStaleOverlayFlags();
+      applyCardPageVisibility(trig, true);
+      after(0.08, () => {
+        if (!active) return;
+        reconcileStaleOverlayFlags();
+        applyCardPageVisibility(trig + "+settle", true);
+      });
+    };
+
+    for (const sel of [
+      "openFolderIcon:location:animated:withCompletion:",
+      "pushExpandedIcon:location:context:animated:completionHandler:"
+    ]) {
+      tryHook("SBHIconManager", sel, (self, orig) => {
+        orig();
+        onFolderOpen("SBHIconManager." + sel);
+      });
+    }
+    for (const sel of [
+      "closeFolderAnimated:withCompletion:",
+      "popExpandedIconAnimated:completionHandler:"
+    ]) {
+      tryHook("SBHIconManager", sel, (self, orig) => {
+        orig();
+        onFolderClose("SBHIconManager." + sel);
+      });
+    }
+    for (const sel of [
+      "openFolder:animated:completion:",
+      "pushNestedViewController:animated:withCompletion:"
+    ]) {
+      tryHook("SBRootFolderController", sel, (self, orig) => {
+        orig();
+        onFolderOpen("SBRootFolderController." + sel);
+      });
+    }
+    for (const sel of [
+      "closeFolderAnimated:completion:",
+      "popNestedViewControllerAnimated:withCompletion:"
+    ]) {
+      tryHook("SBRootFolderController", sel, (self, orig) => {
+        orig();
+        onFolderClose("SBRootFolderController." + sel);
+      });
+    }
+    for (const folderCls of ["SBFloatyFolderController", "SBFolderController"]) {
+      tryHook(folderCls, "viewWillAppear:", (self, orig) => {
+        orig();
+        if (!isKindOf(self, "SBRootFolderController")) onFolderOpen(folderCls + ".viewWillAppear:");
+      });
+      tryHook(folderCls, "viewWillDisappear:", (self, orig) => {
+        orig();
+        if (!isKindOf(self, "SBRootFolderController")) onFolderClose(folderCls + ".viewWillDisappear:");
+      });
+      tryHook(folderCls, "viewDidDisappear:", (self, orig) => {
+        orig();
+        if (!isKindOf(self, "SBRootFolderController")) onFolderClose(folderCls + ".viewDidDisappear:");
+      });
+    }
+
+    // 4. Discrete Today View overlay hooks (no per-frame progress hooks)
+    for (const todayCls of ["SBTodayViewController", "SBHTodayViewController", "SBHOverlayTodayViewController"]) {
+      tryHook(todayCls, "viewWillAppear:", (self, orig) => {
+        orig();
+        overlayFlags.today = true;
+        if (active) applyCardPageVisibility(todayCls + ".viewWillAppear:", true);
+      });
+      tryHook(todayCls, "viewWillDisappear:", (self, orig) => {
+        orig();
+        overlayFlags.today = false;
+        if (active) {
+          reconcileStaleOverlayFlags();
+          applyCardPageVisibility(todayCls + ".viewWillDisappear:", true);
+        }
+      });
+      tryHook(todayCls, "viewDidDisappear:", (self, orig) => {
+        orig();
+        overlayFlags.today = false;
+        if (active) {
+          reconcileStaleOverlayFlags();
+          applyCardPageVisibility(todayCls + ".viewDidDisappear:", true);
+        }
+      });
+    }
     tryHook("SBIconController", "presentTodayViewOverlayAnimated:", (self, orig) => {
       orig();
       overlayFlags.today = true;
@@ -1775,22 +2045,70 @@ function registerObserversAndHooks() {
     tryHook("SBIconController", "dismissTodayViewOverlayAnimated:", (self, orig) => {
       orig();
       overlayFlags.today = false;
-      if (active) after(0.15, () => { if (active) applyCardPageVisibility("SBIconController.dismissTodayViewOverlay", true); });
+      if (active) {
+        reconcileStaleOverlayFlags();
+        applyCardPageVisibility("SBIconController.dismissTodayViewOverlay", true);
+      }
+    });
+    tryHook("SBRootFolderController", "setTodayViewVisible:", (self, orig, vis) => {
+      orig();
+      overlayFlags.today = !!vis;
+      if (active) {
+        reconcileStaleOverlayFlags();
+        applyCardPageVisibility("SBRootFolderController.setTodayViewVisible:", true);
+      }
     });
 
-    // Discrete App Library hooks
+    // 5. Discrete App Library hooks
     tryHook("SBHLibraryViewController", "viewWillAppear:", (self, orig) => {
       orig();
       overlayFlags.library = true;
-      if (active) applyCardPageVisibility("SBHLibraryViewController.viewWillAppear", true);
+      if (active) applyCardPageVisibility("SBHLibraryViewController.viewWillAppear:", true);
+    });
+    tryHook("SBHLibraryViewController", "viewWillDisappear:", (self, orig) => {
+      orig();
+      overlayFlags.library = false;
+      if (active) {
+        reconcileStaleOverlayFlags();
+        applyCardPageVisibility("SBHLibraryViewController.viewWillDisappear:", true);
+      }
     });
     tryHook("SBHLibraryViewController", "viewDidDisappear:", (self, orig) => {
       orig();
       overlayFlags.library = false;
-      if (active) applyCardPageVisibility("SBHLibraryViewController.viewDidDisappear", true);
+      if (active) {
+        reconcileStaleOverlayFlags();
+        applyCardPageVisibility("SBHLibraryViewController.viewDidDisappear:", true);
+      }
+    });
+    tryHook("SBHModalLibraryPresenter", "presentLibraryAnimated:completion:", (self, orig) => {
+      orig();
+      overlayFlags.library = true;
+      if (active) applyCardPageVisibility("SBHModalLibraryPresenter.presentLibrary", true);
+    });
+    tryHook("SBHModalLibraryPresenter", "dismissLibraryAnimated:completion:", (self, orig) => {
+      orig();
+      overlayFlags.library = false;
+      if (active) {
+        reconcileStaleOverlayFlags();
+        applyCardPageVisibility("SBHModalLibraryPresenter.dismissLibrary", true);
+      }
+    });
+    tryHook("SBHIconManager", "presentModalLibraryViewControllerAnimated:", (self, orig) => {
+      orig();
+      overlayFlags.library = true;
+      if (active) applyCardPageVisibility("SBHIconManager.presentModalLibrary", true);
+    });
+    tryHook("SBHIconManager", "dismissModalLibraryViewControllerAnimated:", (self, orig) => {
+      orig();
+      overlayFlags.library = false;
+      if (active) {
+        reconcileStaleOverlayFlags();
+        applyCardPageVisibility("SBHIconManager.dismissModalLibrary", true);
+      }
     });
 
-    // Discrete Spotlight / Search hooks
+    // 6. Discrete Spotlight / Search hooks
     for (const spotCls of [
       "SBSpotlightMultiplexingViewController",
       "SPUIRemoteSearchViewController",
@@ -1800,17 +2118,21 @@ function registerObserversAndHooks() {
       tryHook(spotCls, "viewWillAppear:", (self, orig) => {
         orig();
         overlayFlags.spotlight = true;
-        if (active) applyCardPageVisibility(spotCls + ".viewWillAppear", true);
+        if (active) applyCardPageVisibility(spotCls + ".viewWillAppear:", true);
       });
       tryHook(spotCls, "viewDidDisappear:", (self, orig) => {
         orig();
         overlayFlags.spotlight = false;
-        if (active) applyCardPageVisibility(spotCls + ".viewDidDisappear", true);
+        if (active) {
+          reconcileStaleOverlayFlags();
+          applyCardPageVisibility(spotCls + ".viewDidDisappear:", true);
+        }
       });
     }
 
-    if (hooked.length) {
-      log("Installed low-frequency hooks (" + hooked.length + "): " + hooked.join(", "));
+    hooksInstalled = true;
+    if (newlyHooked.length) {
+      log("Installed low-frequency hooks (" + newlyHooked.length + ", total=" + installedHookKeys.size + "): " + newlyHooked.join(", "));
     }
   }
 
@@ -3162,12 +3484,15 @@ function detach(reason) {
     lastRenderedPlaying = null;
     lastVisibilityLogKey = "";
     isCardVisible = true;
+    isHomeDragging = false;
+    homeDragToken++;
     pausedSinceMs = 0;
     autoHidden = false;
     autoHideTimerToken++;
     overlayFlags.today = false;
     overlayFlags.library = false;
     overlayFlags.spotlight = false;
+    overlayFlags.folder = false;
     if (reason) log("Detached (" + reason + ")");
   });
 }
