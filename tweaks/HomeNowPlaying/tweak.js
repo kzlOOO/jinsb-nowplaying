@@ -1,4 +1,4 @@
-// HomeNowPlaying (v0.4.11) for jinsb
+// HomeNowPlaying (v1.0.1) for jinsb
 // Target: iPhone 17 Pro / iOS 27.2.1 (SpringBoard Home Screen Page 1 dock area)
 // Native iOS 27 Liquid Glass Now Playing card:
 //   - Attached directly to SBRootFolderView for guaranteed button & scrub bar hit-testing
@@ -8,9 +8,11 @@
 //   - Expressive 6-bar equalizer: read-only Dynamic Island MRUWaveformView mirroring + asymmetric attack/release
 //     band-profiled CAKeyframeAnimation (2.4-3.3s seamless phrases, Calm/Balanced/Dynamic presets) + artwork accent color
 //   - Multi-tier track skip (SBMediaController / MediaRemote / MPMusicPlayerController) + interactive seek bar
+//   - Battery-optimized event-driven media sync (zero periodic MediaRemote polling; complete sleep off-screen/in-app/locked)
+//   - Production logging (1-line startup summary + errors only by default; optional Debug Logging switch)
 // Compatible with both resident mode (resident.js) and bridge mode (Script.m).
 
-const VERSION = "0.4.11";
+const VERSION = "1.0.1";
 const TAG = 0x484E50;          // "HNP" (4738640)
 const BTN_PREV_TAG = 0x484E51;
 const BTN_TOGGLE_TAG = 0x484E52;
@@ -176,7 +178,8 @@ const UI = {
   slideOutDuration: 0.16,      // crisp slide off bottom edge
   slideInDuration: 0.20,       // smooth rise back into dock area
   slideExtraMargin: 48,        // extra pt past bottom edge to guarantee full clearance
-  defaultAutoHideMinutes: 3    // 0 = disabled
+  defaultAutoHideMinutes: 3,   // 0 = disabled
+  heartbeatInterval: 15        // low-frequency safety heartbeat (active on Home Screen only; zero MediaRemote polling)
 };
 
 const BLUR_STYLES = {
@@ -259,7 +262,6 @@ let lastParentBounds = null;
 let lastCardHeight = UI.defaultHeight;
 let currentBlurChoice = "";
 let lastTrackWidth = 0;
-let lastTrackY = 0;
 
 // Visibility / overlay tracking (strictly decoupled: single-source page/overlay vs idle auto-hide)
 let isCardVisible = true;
@@ -280,14 +282,18 @@ let detectedProbesLogged = false;
 // Auto-Hide when paused / idle
 let pausedSinceMs = 0;
 let autoHideTimerToken = 0;
+let autoHideDeadlineMs = 0;
 
 // Event / target / bridge handles
 let actionTarget = null;
 let observersRegistered = false;
-let hooksInstalled = false;
 let bridgeBtnHookInstalled = false;
 let darwinStops = [];
+let homeScreenActive = true;
 let displayOff = false;
+let screenCheckToken = 0;
+let mediaDirtyWhileSleeping = false;
+let startupSummaryLogged = false;
 
 // MediaRemote C API bridge (already-loaded symbols only; NO dlopen, strictly guarded by active session)
 let mrTools = null;
@@ -301,7 +307,9 @@ let mrRequestMode = "fallback"; // "fallback" | "supplement"
 
 // Power-saving timers
 let progressTimerStop = null;
+let heartbeatTimerStop = null;
 let refreshDebouncePending = false;
+let lastTrackEndSyncKey = "";
 let heartbeatCounter = 0;
 
 // Cached media state
@@ -451,6 +459,14 @@ function prefWaveformColorMode() {
     const raw = pref("waveformColor");
     return (raw === "White" || raw === "Artwork") ? raw : "Artwork";
   }, "Artwork");
+}
+
+function prefDebugLogging() {
+  return safe("pref:debugLogging", () => !!pref("debugLogging"), false);
+}
+
+function debugLog(msg) {
+  if (prefDebugLogging()) log(msg);
 }
 
 function prefCornerRadius(cardH) {
@@ -636,7 +652,7 @@ function probeVisibilityAPIsOnce() {
       "leadingCustomViewVisibilityProgress", "trailingCustomViewVisibilityProgress",
       "todayViewVisibilityProgress", "searchVisibilityProgress", "isTodayViewVisible"
     ]);
-    log("Visibility API probes: " + (found.length ? found.join(" | ") : "none"));
+    debugLog("Visibility API probes: " + (found.length ? found.join(" | ") : "none"));
   });
 }
 
@@ -815,9 +831,10 @@ function updateAutoHideState(trigger, animated) {
       const wasIdleHidden = isIdleHidden;
       pausedSinceMs = 0;
       autoHideTimerToken++;
+      autoHideDeadlineMs = 0;
       isIdleHidden = false;
       if (wasIdleHidden) {
-        log("Auto-hide cleared: playback resumed");
+        debugLog("Auto-hide cleared: playback resumed");
       }
       applyCardVisibility(trigger || "play-resume", "play-resume", animated !== false);
       syncProgressTimerState();
@@ -826,9 +843,10 @@ function updateAutoHideState(trigger, animated) {
 
     if (mins <= 0) {
       autoHideTimerToken++;
+      autoHideDeadlineMs = 0;
       if (isIdleHidden) {
         isIdleHidden = false;
-        log("Auto-hide disabled (0 min): restoring card");
+        debugLog("Auto-hide disabled (0 min): restoring card");
       }
       applyCardVisibility(trigger || "autoHide-off", "autoHide-off", animated !== false);
       syncProgressTimerState();
@@ -841,21 +859,27 @@ function updateAutoHideState(trigger, animated) {
 
     const timeoutMs = mins * 60000;
     const elapsedMs = Date.now() - pausedSinceMs;
+    const targetDeadlineMs = pausedSinceMs + timeoutMs;
     if (elapsedMs >= timeoutMs) {
       autoHideTimerToken++;
+      autoHideDeadlineMs = 0;
       if (!isIdleHidden) {
         isIdleHidden = true;
-        log("Auto-hide triggered after " + mins + " min paused/idle");
+        debugLog("Auto-hide triggered after " + mins + " min paused/idle");
       }
       applyCardVisibility(trigger || "autoHide-timeout", "autoHide:paused", animated !== false);
     } else {
       isIdleHidden = false;
-      const token = ++autoHideTimerToken;
-      const waitSec = Math.max(0.5, (timeoutMs - elapsedMs) / 1000);
-      after(waitSec, () => {
-        if (!active || token !== autoHideTimerToken) return;
-        updateAutoHideState("autoHide-timer", true);
-      });
+      if (Math.abs(autoHideDeadlineMs - targetDeadlineMs) > 1000) {
+        autoHideDeadlineMs = targetDeadlineMs;
+        const token = ++autoHideTimerToken;
+        const waitSec = Math.max(0.5, (timeoutMs - elapsedMs) / 1000);
+        after(waitSec, () => {
+          if (!active || token !== autoHideTimerToken) return;
+          autoHideDeadlineMs = 0;
+          updateAutoHideState("autoHide-timer", true);
+        });
+      }
       applyCardVisibility(trigger || "autoHide-armed", "autoHide-armed", animated !== false);
     }
     syncProgressTimerState();
@@ -879,7 +903,7 @@ function applyCardVisibility(trigger, reason, animated) {
     const effReason = isPageHidden
       ? (lastPageHiddenReason || reason || "page-hidden")
       : (isIdleHidden ? "autoHide:paused" : (reason || "home-page1"));
-    log("Visibility -> " + (shouldShow ? "VISIBLE" : "HIDDEN") +
+    debugLog("Visibility -> " + (shouldShow ? "VISIBLE" : "HIDDEN") +
       " [reason=" + effReason + ", trigger=" + trigger + "]");
 
     isCardVisible = shouldShow;
@@ -1049,9 +1073,43 @@ function reconcileStaleOverlayFlags() {
 }
 
 // ---------------- Visibility & power-saving helpers ----------------
+function isScreenOnAndUnlocked() {
+  return safe("screenUnlocked", () => {
+    const BL = safeClass("SBBacklightController");
+    if (BL) {
+      const bl = safeCall(BL, "sharedInstanceIfExists");
+      if (bl && canCall(bl, "screenIsOn") && !safeCall(bl, "screenIsOn")) return false;
+    }
+    const LSM = safeClass("SBLockScreenManager");
+    if (LSM) {
+      const lsm = safeCall(LSM, "sharedInstanceIfExists");
+      if (lsm && canCall(lsm, "isUILocked") && safeCall(lsm, "isUILocked")) return false;
+    }
+    return true;
+  }, true);
+}
+
+function isFrontMostAppActive() {
+  return safe("frontApp", () => {
+    const UIApp = safeClass("UIApplication");
+    if (!UIApp) return false;
+    const app = safeCall(UIApp, "sharedApplication");
+    if (app && canCall(app, "_accessibilityFrontMostApplication")) {
+      return !!safeCall(app, "_accessibilityFrontMostApplication");
+    }
+    return false;
+  }, false);
+}
+
 function isHomeScreenVisible() {
-  if (!active || displayOff || !cardView || !parentView || !isCardVisible) return false;
+  if (!active || !homeScreenActive || !cardView || !parentView || !isCardVisible) return false;
   return safe("visibility", () => {
+    if (!isScreenOnAndUnlocked()) {
+      displayOff = true;
+      return false;
+    }
+    displayOff = false;
+
     if (safeCall(cardView, "isHidden")) return false;
     const isWin = isKindOf(parentView, "UIWindow");
     const win = isWin ? parentView : safeCall(parentView, "window");
@@ -1063,26 +1121,29 @@ function isHomeScreenVisible() {
     const wAlpha = safeCall(win, "alpha");
     if (typeof wAlpha === "number" && wAlpha <= 0.01) return false;
 
-    const BL = safeClass("SBBacklightController");
-    if (BL) {
-      const bl = safeCall(BL, "sharedInstanceIfExists");
-      if (bl && canCall(bl, "screenIsOn") && !safeCall(bl, "screenIsOn")) return false;
-    }
-    const LSM = safeClass("SBLockScreenManager");
-    if (LSM) {
-      const lsm = safeCall(LSM, "sharedInstanceIfExists");
-      if (lsm && canCall(lsm, "isUILocked") && safeCall(lsm, "isUILocked")) return false;
-    }
-    const UIApp = safeClass("UIApplication");
-    if (UIApp) {
-      const app = safeCall(UIApp, "sharedApplication");
-      if (app && canCall(app, "_accessibilityFrontMostApplication")) {
-        const front = safeCall(app, "_accessibilityFrontMostApplication");
-        if (front) return false;
-      }
-    }
+    if (isFrontMostAppActive()) return false;
     return true;
   }, false);
+}
+
+function isSleepingForMedia() {
+  if (!active) return true;
+  if (!homeScreenActive) return true;
+  if (!isScreenOnAndUnlocked()) {
+    displayOff = true;
+    return true;
+  }
+  displayOff = false;
+  if (isFrontMostAppActive()) return true;
+  return false;
+}
+
+function markUserInteractiveWake() {
+  displayOff = false;
+  if (!homeScreenActive) {
+    homeScreenActive = true;
+  }
+  startHeartbeatTimer();
 }
 
 function stopProgressTimer() {
@@ -1090,6 +1151,79 @@ function stopProgressTimer() {
     safe("stopProgressTimer", () => progressTimerStop());
     progressTimerStop = null;
   }
+}
+
+function stopHeartbeatTimer() {
+  if (heartbeatTimerStop) {
+    safe("stopHeartbeatTimer", () => heartbeatTimerStop());
+    heartbeatTimerStop = null;
+  }
+}
+
+function runHeartbeatTick() {
+  const hasDarwinWake = typeof onPost === "function";
+  const screenLive = isScreenOnAndUnlocked();
+  displayOff = !screenLive;
+
+  if (!active || !homeScreenActive || (hasDarwinWake && !screenLive)) {
+    stopHeartbeatTimer();
+    stopProgressTimer();
+    syncEqualizerState(false);
+    return;
+  }
+  if (!screenLive) {
+    // Bridge mode (no onPost): skip work while display is off; Script.m jinsb_resting suspends the timer
+    stopProgressTimer();
+    syncEqualizerState(false);
+    return;
+  }
+  heartbeatCounter++;
+
+  // If detached while on Home Screen, try reattaching
+  if (!cardView || !parentView) {
+    attach("heartbeat");
+    return;
+  }
+
+  // Respect 0.5s cooldown after any recent page/overlay hook before running fallback reconciliation
+  if ((Date.now() - lastPageHookMs) >= 500) {
+    reconcileStaleOverlayFlags();
+    applyCardPageVisibility("heartbeat", true);
+  }
+
+  // Catch auto-hide elapsed while device slept or screen was off (decoupled from page visibility)
+  if (!mediaState.isPlaying && !isIdleHidden && pausedSinceMs > 0) {
+    const mins = prefNumber("autoHideMinutes", 0, 30, UI.defaultAutoHideMinutes);
+    if (mins > 0 && (Date.now() - pausedSinceMs) >= mins * 60000) {
+      isIdleHidden = true;
+      autoHideDeadlineMs = 0;
+      debugLog("Auto-hide triggered (heartbeat) after " + mins + " min paused/idle");
+      applyCardVisibility("heartbeat", "autoHide:paused", true);
+    }
+  }
+
+  const visible = isHomeScreenVisible();
+  if (!visible) {
+    stopProgressTimer();
+    syncEqualizerState(false);
+    return;
+  }
+
+  // If a media notification arrived while sleeping (e.g. inside another app), sync once now that Home is visible
+  if (mediaDirtyWhileSleeping) {
+    mediaDirtyWhileSleeping = false;
+    refreshMedia("wake-dirty", true);
+  }
+
+  // Event-driven architecture: heartbeat NEVER polls MediaRemote — only steady-state layout & timer guard
+  updateLayoutAndStyle(false);
+  syncProgressTimerState();
+}
+
+function startHeartbeatTimer() {
+  const hasDarwinWake = typeof onPost === "function";
+  if (!active || !homeScreenActive || (hasDarwinWake && displayOff) || heartbeatTimerStop) return;
+  heartbeatTimerStop = every(UI.heartbeatInterval, () => runHeartbeatTick());
 }
 
 function syncProgressTimerState() {
@@ -1108,12 +1242,25 @@ function syncProgressTimerState() {
         return;
       }
       renderProgressOnly();
+      // Event-driven track-end sync: trigger one MediaRemote refresh when local interpolation reaches track end
+      if (!isScrubbing && mediaState.duration > 0) {
+        const liveEl = computeLiveElapsed();
+        const trackEndKey = mediaState.title + "|" + mediaState.artist + "|" + Math.round(mediaState.duration);
+        if (liveEl >= mediaState.duration - 0.3) {
+          if (trackEndKey !== lastTrackEndSyncKey) {
+            lastTrackEndSyncKey = trackEndKey;
+            scheduleMediaRefresh(0.8, "track-end");
+          }
+        } else if (lastTrackEndSyncKey && liveEl < mediaState.duration - 2.0) {
+          lastTrackEndSyncKey = "";
+        }
+      }
     });
   } else if (!shouldTick && progressTimerStop) {
     stopProgressTimer();
   }
 
-  // Only run musical equalizer timer when playing + visible + not scrubbing (0% CPU otherwise)
+  // Only run musical equalizer when playing + visible + not scrubbing (0% CPU otherwise)
   syncEqualizerState(active && mediaState.hasTrack && mediaState.isPlaying && visible && !isScrubbing);
 }
 
@@ -1199,7 +1346,7 @@ function computeLiveElapsed() {
   return elapsed;
 }
 
-function applyMediaInfo(info, apiName, mcHint) {
+function applyMediaInfo(info, apiName, mcHint, preserveCachedArtwork) {
   safe("applyMediaInfo", () => {
     const title = toSafeString(dictGet(info, MR_TITLE)).trim();
     let artist = toSafeString(dictGet(info, MR_ARTIST)).trim();
@@ -1217,7 +1364,6 @@ function applyMediaInfo(info, apiName, mcHint) {
       if (len > 0 && len < 20 * 1024 * 1024) artBytes = len;
     }
     const artId = toSafeString(dictGet(info, MR_ARTWORK_ID));
-    const artKey = artBytes > 0 ? (artId || (title + "|" + artist + "|" + artBytes)) : "";
 
     let playing = false;
     if (mcHint && typeof mcHint.isPlaying === "boolean") {
@@ -1235,7 +1381,18 @@ function applyMediaInfo(info, apiName, mcHint) {
     const effectiveRate = Number.isFinite(rateRaw) ? rateRaw : (playing ? 1 : 0);
     const sameTrack = hasTrack && title === mediaState.title && artist === mediaState.artist;
     const holdSeekPos = !isScrubbing && sameTrack && Date.now() < scrubHoldUntilMs;
-    if (!sameTrack) scrubHoldUntilMs = 0;
+    if (!sameTrack) {
+      scrubHoldUntilMs = 0;
+      lastTrackEndSyncKey = "";
+    }
+
+    // Preserve already-cached artwork on same-track SBMediaController updates that omit ArtworkData
+    const keepArtwork = !!(preserveCachedArtwork && sameTrack && artBytes === 0 && mediaState.hasArtwork && mediaState.artworkKey);
+    // Strict cache key: avoids UIImage re-decode & accent re-extraction whenever track & artwork payload are unchanged
+    const artKey = keepArtwork
+      ? mediaState.artworkKey
+      : (artBytes > 0 ? (title + "|" + artist + "|" + artBytes + (artId ? ("|" + artId) : "")) : "");
+    const effectiveArtBytes = keepArtwork ? mediaState.artworkBytes : artBytes;
 
     mediaState.api = apiName;
     mediaState.hasTrack = hasTrack;
@@ -1248,8 +1405,8 @@ function applyMediaInfo(info, apiName, mcHint) {
       mediaState.timestampSec = timestampSec > 0 ? timestampSec : (Date.now() / 1000);
     }
     mediaState.playbackRate = effectiveRate;
-    mediaState.hasArtwork = artBytes > 0;
-    mediaState.artworkBytes = artBytes;
+    mediaState.hasArtwork = effectiveArtBytes > 0;
+    mediaState.artworkBytes = effectiveArtBytes;
     mediaState.artworkKey = artKey;
 
     const sig = [
@@ -1266,15 +1423,15 @@ function applyMediaInfo(info, apiName, mcHint) {
       if (hasTrack) {
         const liveEl = computeLiveElapsed();
         const rem = duration > 0 ? Math.max(0, Math.round(duration) - Math.floor(liveEl)) : -1;
-        log("Media update [api=" + apiName + "]: state=" + (mediaState.isPlaying ? "playing" : "paused") +
+        debugLog("Media update [api=" + apiName + "]: state=" + (mediaState.isPlaying ? "playing" : "paused") +
           " title=" + JSON.stringify(title || "(none)") +
           " artist=" + JSON.stringify(artist || "(none)") +
-          " artwork=" + (artBytes > 0 ? "yes(" + artBytes + "B)" : "no") +
+          " artwork=" + (effectiveArtBytes > 0 ? "yes(" + effectiveArtBytes + "B)" : "no") +
           " elapsed=" + formatTime(liveEl) +
           " remaining=" + (rem >= 0 ? "-" + formatTime(rem) : "--:--") +
           " duration=" + formatTime(duration));
       } else {
-        log("Media update [api=" + apiName + "]: state=idle (no active track)");
+        debugLog("Media update [api=" + apiName + "]: state=idle (no active track)");
       }
     }
 
@@ -1292,6 +1449,7 @@ function applyMediaInfo(info, apiName, mcHint) {
 function refreshMedia(reason, allowFallbackMR) {
   safe("refreshMedia:" + reason, () => {
     if (!active) return;
+    mediaDirtyWhileSleeping = false;
 
     const mc = getMediaController();
     let sbUsed = false;
@@ -1317,7 +1475,7 @@ function refreshMedia(reason, allowFallbackMR) {
       }
 
       if (sbUsed && (sbGotData || !mrHasGetInfo || !allowFallbackMR)) {
-        applyMediaInfo(sbInfo, "SBMediaController", sbHint);
+        applyMediaInfo(sbInfo, "SBMediaController", sbHint, !!allowFallbackMR);
         if (allowFallbackMR && mrHasGetInfo && sbHint.hasTrack && (!mediaState.title || !mediaState.hasArtwork)) {
           requestMediaRemoteInfo("supplement");
         }
@@ -1329,16 +1487,40 @@ function refreshMedia(reason, allowFallbackMR) {
       return;
     }
 
-    applyMediaInfo(null, mc ? "SBMediaController" : "none", sbHint);
+    applyMediaInfo(null, mc ? "SBMediaController" : "none", sbHint, false);
   });
 }
 
-function scheduleMediaRefresh(delaySec, reason) {
-  if (!active || refreshDebouncePending) return;
+function scheduleMediaRefresh(delaySec, reason, passiveNotification) {
+  if (!active) return;
+  if (passiveNotification && isSleepingForMedia()) {
+    // True sleep while locked/off-screen/in-app: skip UIImage decode, accent extraction & MediaRemote IPC
+    mediaDirtyWhileSleeping = true;
+    safe("sleepPlayCheck", () => {
+      const mc = getMediaController();
+      if (mc && canCall(mc, "isPlaying")) {
+        if (safeCall(mc, "isPlaying")) {
+          pausedSinceMs = 0;
+          isIdleHidden = false;
+          autoHideTimerToken++;
+          autoHideDeadlineMs = 0;
+        } else if (pausedSinceMs <= 0) {
+          pausedSinceMs = Date.now();
+        }
+      }
+    });
+    return;
+  }
+  if (refreshDebouncePending) return;
   refreshDebouncePending = true;
   after(delaySec, () => {
     refreshDebouncePending = false;
-    if (active) refreshMedia(reason, true);
+    if (!active) return;
+    if (passiveNotification && isSleepingForMedia()) {
+      mediaDirtyWhileSleeping = true;
+      return;
+    }
+    refreshMedia(reason, true);
   });
 }
 
@@ -1464,7 +1646,7 @@ function probeMediaControlSelectorsOnce() {
       ? ["skipToNextItem", "skipToPreviousItem", "setCurrentPlaybackTime:"].filter(s => canCall(mpPlayer, s))
       : [];
 
-    log("Media control probes: SBMediaController[" + (sbHits.length ? sbHits.join(",") : "none") + "]" +
+    debugLog("Media control probes: SBMediaController[" + (sbHits.length ? sbHits.join(",") : "none") + "]" +
       " | MediaRemoteC[sendCmd=" + (mrHasSendCmd ? "yes" : "no") + ",getInfo=" + (mrHasGetInfo ? "yes" : "no") + "]" +
       " | MediaRemoteObjC[" + (mrInfo.length ? mrInfo.join(",") : "none") + "]" +
       " | MPMusicPlayerController[" + (mpHits.length ? mpHits.join(",") : "none") + "]");
@@ -1566,22 +1748,23 @@ function sendMediaRemoteCommand(mc, cmdCode, optionsDict, attempts) {
 function sendPlaybackCommand(action) {
   safe("cmd:" + action, () => {
     if (!active) return;
+    markUserInteractiveWake();
 
-    log("[BTN 1/5] Tap detected: action=" + action);
+    debugLog("[BTN 1/5] Tap detected: action=" + action);
     if (action === "prev") springButtonRelease(prevButton);
     else if (action === "toggle") springButtonRelease(toggleButton);
     else if (action === "next") springButtonRelease(nextButton);
 
     const mc = getMediaController();
     const session = hasLiveMediaSession(mc);
-    log("[BTN 2/5] Pre-command state [" + action + "]: " + session.summary);
+    debugLog("[BTN 2/5] Pre-command state [" + action + "]: " + session.summary);
 
     // Crash-prevention guard: when no active media app or track exists ("Not Playing"),
     // skip sending media commands so SpringBoard never crashes on nil client state.
     if (!session.hasActiveSession) {
-      log("[BTN 3/5] Skipped [" + action + "]: no active Now Playing app/track (safe idle guard)");
-      log("[BTN 4/5] No command executed");
-      log("[BTN 5/5] Done (idle state preserved)");
+      debugLog("[BTN 3/5] Skipped [" + action + "]: no active Now Playing app/track (safe idle guard)");
+      debugLog("[BTN 4/5] No command executed");
+      debugLog("[BTN 5/5] Done (idle state preserved)");
       return;
     }
 
@@ -1592,13 +1775,13 @@ function sendPlaybackCommand(action) {
     if (action === "toggle") {
       // Proven crash-free path on iOS 27.2.1
       if (mc && canCall(mc, "togglePlayPauseForEventSource:")) {
-        log("[BTN 3/5] Calling SBMediaController.togglePlayPauseForEventSource:(0)");
+        debugLog("[BTN 3/5] Calling SBMediaController.togglePlayPauseForEventSource:(0)");
         const res = safeCall(mc, "togglePlayPauseForEventSource:", 0);
         attempts.push("SBMediaController.togglePlayPauseForEventSource:(0)->" + String(res));
         executed = true;
         winner = "SBMediaController.togglePlayPauseForEventSource:";
       } else if (mc && canCall(mc, "togglePlayPause")) {
-        log("[BTN 3/5] Calling SBMediaController.togglePlayPause");
+        debugLog("[BTN 3/5] Calling SBMediaController.togglePlayPause");
         const res = safeCall(mc, "togglePlayPause");
         attempts.push("SBMediaController.togglePlayPause->" + String(res));
         executed = true;
@@ -1614,7 +1797,7 @@ function sendPlaybackCommand(action) {
       // Priority 2: MediaRemote (MRNowPlayingRequest / MRMediaRemoteSendCommand)
       // Priority 3: MPMusicPlayerController.systemMusicPlayer fallback
       const cmdCode = action === "prev" ? MR_CMD_PREV : MR_CMD_NEXT;
-      log("[BTN 3/5] Dispatching track skip [" + action + "] (kMR=" + cmdCode + ")");
+      debugLog("[BTN 3/5] Dispatching track skip [" + action + "] (kMR=" + cmdCode + ")");
       const mrRes = sendMediaRemoteCommand(mc, cmdCode, null, attempts);
       if (mrRes.ok) {
         executed = true;
@@ -1634,21 +1817,21 @@ function sendPlaybackCommand(action) {
       }
     }
 
-    log("[BTN 4/5] Command finished [" + action + "]: ok=" + executed +
+    debugLog("[BTN 4/5] Command finished [" + action + "]: ok=" + executed +
       (winner ? (" via " + winner) : "") +
       " | tried: " + (attempts.length ? attempts.join("; ") : "none"));
 
     // Do NOT start equalizer immediately; wait for real SBMediaController state confirmation
     after(0.3, () => {
       if (active) {
-        log("[BTN 5/5] Refreshing media state after [" + action + "] (0.3s)");
+        debugLog("[BTN 5/5] Refreshing media state after [" + action + "] (0.3s)");
         refreshMedia("cmd-fast-" + action, true);
       }
     });
     after(1.0, () => {
       if (active) refreshMedia("cmd-settle-" + action, true);
     });
-    log("[BTN 5/5] Post-command refresh scheduled for [" + action + "]");
+    debugLog("[BTN 5/5] Post-command refresh scheduled for [" + action + "]");
   });
 }
 
@@ -1656,14 +1839,14 @@ function seekToPlaybackPosition(targetSec) {
   safe("seek", () => {
     if (!active) return;
     if (!mediaState.hasTrack || !(mediaState.duration > 0) || !Number.isFinite(targetSec)) {
-      log("[SEEK] Skipped: no active track or invalid duration (hasTrack=" + mediaState.hasTrack + ", dur=" + mediaState.duration + ")");
+      debugLog("[SEEK] Skipped: no active track or invalid duration (hasTrack=" + mediaState.hasTrack + ", dur=" + mediaState.duration + ")");
       return;
     }
 
     const mc = getMediaController();
     const session = hasLiveMediaSession(mc);
     if (!session.hasActiveSession) {
-      log("[SEEK] Skipped: no active Now Playing session (" + session.summary + ")");
+      debugLog("[SEEK] Skipped: no active Now Playing session (" + session.summary + ")");
       return;
     }
 
@@ -1702,13 +1885,14 @@ function seekToPlaybackPosition(targetSec) {
       }
     }
 
-    log("[SEEK] Target=" + formatTime(clamped) + "/" + formatTime(mediaState.duration) + " (" + pct + "%) ok=" + executed +
+    debugLog("[SEEK] Target=" + formatTime(clamped) + "/" + formatTime(mediaState.duration) + " (" + pct + "%) ok=" + executed +
       (winner ? (" via " + winner) : "") +
       " | tried: " + (attempts.length ? attempts.join("; ") : "none"));
 
     if (executed) {
       mediaState.elapsedBase = clamped;
       mediaState.timestampSec = Date.now() / 1000;
+      lastTrackEndSyncKey = "";
       scrubHoldUntilMs = Date.now() + 1400;
       after(0.45, () => { if (active && !isScrubbing) refreshMedia("seek-fast", true); });
       after(1.3, () => { if (active && !isScrubbing) refreshMedia("seek-settle", true); });
@@ -1732,7 +1916,7 @@ function ensureActionTarget() {
         "hnp_btnCancel:": ["v24@0:8@16", (self, orig, sender) => springButtonRelease(sender)],
         "hnp_scrub:": ["v24@0:8@16", (self, orig, gesture) => handleScrubGesture(gesture)],
         "hnp_scrubTap:": ["v24@0:8@16", (self, orig, gesture) => handleScrubTap(gesture)],
-        "hnp_mediaChanged:": ["v24@0:8@16", () => scheduleMediaRefresh(0.15, "notif")]
+        "hnp_mediaChanged:": ["v24@0:8@16", () => scheduleMediaRefresh(0.15, "notif", true)]
       });
       if (TargetCls && canCall(TargetCls, "alloc")) {
         const inst = TargetCls.call("alloc");
@@ -1787,7 +1971,7 @@ function registerObserversAndHooks() {
         safeCall(nc, "addObserver:selector:name:object:", target, "hnp_mediaChanged:", n, null);
       }
       observersRegistered = true;
-      log("Registered NSNotificationCenter observers (" + names.length + ")");
+      debugLog("Registered NSNotificationCenter observers (" + names.length + ")");
     });
   }
 
@@ -1798,7 +1982,7 @@ function registerObserversAndHooks() {
     const delCls = svDel ? classNameOf(svDel) : "";
     if (!scrollDelegateLogged && (svCls || delCls)) {
       scrollDelegateLogged = true;
-      log("Home scroll target: scrollView=" + (svCls || "<none>") + ", delegate=" + (delCls || "<none>"));
+      debugLog("Home scroll target: scrollView=" + (svCls || "<none>") + ", delegate=" + (delCls || "<none>"));
     }
 
     const newlyHooked = [];
@@ -1807,7 +1991,11 @@ function registerObserversAndHooks() {
       const key = clsName + "." + sel;
       if (installedHookKeys.has(key)) return;
       safe("hook:" + key, () => {
-        if (!safeClass(clsName)) return;
+        const K = safeClass(clsName);
+        if (!K) return;
+        if (canCall(K, "instancesRespondToSelector:") && !safeCall(K, "instancesRespondToSelector:", sel)) {
+          return;
+        }
         if (hook(clsName, sel, fn)) {
           installedHookKeys.add(key);
           newlyHooked.push(key);
@@ -1815,32 +2003,45 @@ function registerObserversAndHooks() {
       });
     };
 
-    // Media change hooks
+    // Media change hooks (passive notifications: sleep automatically when off-screen/in-app/locked)
     tryHook("SBMediaController", "_mediaRemoteNowPlayingInfoDidChange:", (self, orig) => {
       orig();
-      if (active) scheduleMediaRefresh(0.15, "sb-info-change");
+      if (active) scheduleMediaRefresh(0.15, "sb-info-change", true);
     });
     tryHook("SBMediaController", "_mediaRemoteNowPlayingApplicationIsPlayingDidChange:", (self, orig) => {
       orig();
-      if (active) scheduleMediaRefresh(0.15, "sb-play-change");
+      if (active) scheduleMediaRefresh(0.15, "sb-play-change", true);
     });
 
-    // Home Screen lifecycle hooks
+    // Home Screen lifecycle hooks (full sleep while in another app; immediate resume on return)
+    const onHomeAppear = (trigger) => {
+      if (!active) return;
+      homeScreenActive = true;
+      displayOff = !isScreenOnAndUnlocked();
+      isHomeDragging = false;
+      predictiveLockUntilMs = 0;
+      reconcileStaleOverlayFlags();
+      applyCardPageVisibility(trigger, false);
+      startHeartbeatTimer();
+      if (!displayOff) {
+        syncProgressTimerState();
+        scheduleMediaRefresh(0.1, trigger);
+      }
+    };
+    tryHook("SBRootFolderController", "viewWillAppear:", (self, orig) => {
+      orig();
+      onHomeAppear("home-will-appear");
+    });
     tryHook("SBRootFolderController", "viewDidAppear:", (self, orig) => {
       orig();
-      if (active) {
-        displayOff = false;
-        isHomeDragging = false;
-        predictiveLockUntilMs = 0;
-        reconcileStaleOverlayFlags();
-        applyCardPageVisibility("home-appear", false);
-        scheduleMediaRefresh(0.1, "home-appear");
-      }
+      onHomeAppear("home-appear");
     });
     tryHook("SBRootFolderController", "viewDidDisappear:", (self, orig) => {
       orig();
+      homeScreenActive = false;
       stopProgressTimer();
       syncEqualizerState(false);
+      stopHeartbeatTimer();
     });
 
     // 1. Single-source scroll delegate hooks on SBRootFolderView ONLY (4 hooks; ZERO per-frame hooks!)
@@ -1934,44 +2135,49 @@ function registerObserversAndHooks() {
       });
     }
 
-    hooksInstalled = true;
     if (newlyHooked.length) {
-      log("Installed single-source hooks (" + newlyHooked.length + ", total=" + installedHookKeys.size + "): " + newlyHooked.join(", "));
+      debugLog("Installed single-source hooks (" + newlyHooked.length + ", total=" + installedHookKeys.size + "): " + newlyHooked.join(", "));
     }
   }
 
   if (!darwinStops.length && typeof onPost === "function") {
     safe("onPost", () => {
-      darwinStops.push(onPost("com.apple.springboard.lockstate", () => {
-        if (!active) return;
-        after(0.2, () => {
-          if (!active) return;
-          reconcileStaleOverlayFlags();
-          applyCardPageVisibility("lockstate", false);
-          if (isHomeScreenVisible()) {
-            displayOff = false;
-            refreshMedia("unlock", true);
-          } else {
-            stopProgressTimer();
-            syncEqualizerState(false);
+      const evaluateScreenWake = (trigger, token, allowRetry) => {
+        if (!active || token !== screenCheckToken) return;
+        const screenLive = isScreenOnAndUnlocked();
+        displayOff = !screenLive;
+        if (!screenLive) {
+          stopProgressTimer();
+          syncEqualizerState(false);
+          stopHeartbeatTimer();
+          if (allowRetry) {
+            // Secondary check catches Face ID / CoverSheet unlock animations that settle after 0.2s
+            after(0.65, () => evaluateScreenWake(trigger + "-retry", token, false));
           }
-        });
-      }));
-      darwinStops.push(onPost("com.apple.iokit.hid.displayStatus", () => {
+          return;
+        }
+        // Self-heal homeScreenActive if unlock returns directly to Home without viewWillAppear:
+        if (!homeScreenActive && !isFrontMostAppActive()) {
+          homeScreenActive = true;
+        }
+        reconcileStaleOverlayFlags();
+        applyCardPageVisibility(trigger, false);
+        if (homeScreenActive) startHeartbeatTimer();
+        if (isHomeScreenVisible()) {
+          syncProgressTimerState();
+          scheduleMediaRefresh(0.1, trigger);
+        } else {
+          stopProgressTimer();
+          syncEqualizerState(false);
+        }
+      };
+      const handleScreenStateChange = (trigger) => {
         if (!active) return;
-        after(0.2, () => {
-          if (!active) return;
-          reconcileStaleOverlayFlags();
-          applyCardPageVisibility("displayStatus", false);
-          const visible = isHomeScreenVisible();
-          displayOff = !visible;
-          if (visible) refreshMedia("display-on", true);
-          else {
-            stopProgressTimer();
-            syncEqualizerState(false);
-          }
-        });
-      }));
+        const token = ++screenCheckToken;
+        after(0.2, () => evaluateScreenWake(trigger, token, true));
+      };
+      darwinStops.push(onPost("com.apple.springboard.lockstate", () => handleScreenStateChange("unlock")));
+      darwinStops.push(onPost("com.apple.iokit.hid.displayStatus", () => handleScreenStateChange("display-on")));
     });
   }
 }
@@ -1985,6 +2191,14 @@ function unregisterObservers() {
     });
     observersRegistered = false;
   }
+}
+
+function unregisterDarwinObservers() {
+  if (!darwinStops.length) return;
+  for (const stop of darwinStops) {
+    if (typeof stop === "function") safe("stopDarwin", () => stop());
+  }
+  darwinStops = [];
 }
 
 // ---------------- Parent view discovery ----------------
@@ -2047,11 +2261,6 @@ function findParentView() {
 // ---------------- Liquid Glass styling, shadows, specular rim & symbols ----------------
 function isLightStyle(choice) {
   return choice === "Light Thin";
-}
-
-function isDarkStyle(choice) {
-  return choice === "Liquid Glass" || choice === "Liquid Glass Clear" ||
-    choice === "Liquid Glass Regular" || choice === "Dark Ultra Thin" || choice === "Dark Thin";
 }
 
 function wantsGlassBackdrop(choice) {
@@ -2170,7 +2379,7 @@ function createBackdropView(choice, w, h, cornerRadius) {
       const bv = safeAllocInit("UIVisualEffectView", "initWithEffect:", eff);
       if (!bv) return null;
       configureBackdropLayer(bv, w, h, cornerRadius);
-      log("Material selected: UIGlassEffect (style=" + usedStyle + ", tint=nil, choice=" + choice + ")");
+      debugLog("Material selected: UIGlassEffect (style=" + usedStyle + ", tint=nil, choice=" + choice + ")");
       return bv;
     }, null);
     if (glassView) return { view: glassView, kind: "UIGlassEffect" };
@@ -2196,7 +2405,7 @@ function createBackdropView(choice, w, h, cornerRadius) {
       if (!mv || !isKindOf(mv, "UIView")) return null;
       if (canCall(mv, "setWeighting:")) safeCall(mv, "setWeighting:", 1.0);
       configureBackdropLayer(mv, w, h, cornerRadius);
-      log("Material selected: MTMaterialView (" + desc + ", choice=" + choice + ")");
+      debugLog("Material selected: MTMaterialView (" + desc + ", choice=" + choice + ")");
       return mv;
     }, null);
     if (mtView) return { view: mtView, kind: "MTMaterialView" };
@@ -2208,12 +2417,12 @@ function createBackdropView(choice, w, h, cornerRadius) {
     const bv = safeAllocInit("UIVisualEffectView", "initWithEffect:", blur.effect);
     if (bv) {
       configureBackdropLayer(bv, w, h, cornerRadius);
-      log("Material selected: UIBlurEffect (style=" + blur.styleId + ", choice=" + choice + ")");
+      debugLog("Material selected: UIBlurEffect (style=" + blur.styleId + ", choice=" + choice + ")");
       return { view: bv, kind: "UIBlurEffect" };
     }
   }
 
-  log("Material selected: fallback solid translucent (choice=" + choice + ")");
+  debugLog("Material selected: fallback solid translucent (choice=" + choice + ")");
   return { view: null, kind: "fallback" };
 }
 
@@ -2226,7 +2435,12 @@ function swapBackdropView(choice, w, h, cornerRadius) {
       blurView = null;
     }
     activeMaterialKind = next.kind;
+    const UIColor = safeClass("UIColor");
     if (next.view) {
+      if (UIColor) {
+        const clear = safeCall(UIColor, "clearColor");
+        if (clear) safeCall(glassBody, "setBackgroundColor:", clear);
+      }
       blurView = next.view;
       if (scrimView && canCall(glassBody, "insertSubview:belowSubview:")) {
         safeCall(glassBody, "insertSubview:belowSubview:", blurView, scrimView);
@@ -2235,6 +2449,9 @@ function swapBackdropView(choice, w, h, cornerRadius) {
       } else {
         safeCall(glassBody, "addSubview:", blurView);
       }
+    } else if (UIColor) {
+      const fallbackBg = safeCall(UIColor, "colorWithWhite:alpha:", 0.14, 0.56);
+      if (fallbackBg) safeCall(glassBody, "setBackgroundColor:", fallbackBg);
     }
   });
 }
@@ -2580,7 +2797,7 @@ function extractArtworkAccentColor(fullImage) {
     }
 
     if (wSum <= 0.01) {
-      log("Waveform accent color: monochrome artwork -> vibrancy white");
+      debugLog("Waveform accent color: monochrome artwork -> vibrancy white");
       return null;
     }
 
@@ -2596,7 +2813,7 @@ function extractArtworkAccentColor(fullImage) {
     if (!UIColor || !canCall(UIColor, "colorWithHue:saturation:brightness:alpha:")) return null;
     const col = safeCall(UIColor, "colorWithHue:saturation:brightness:alpha:", hue, outSat, outBri, 0.94);
     if (col) {
-      log("Waveform accent color: HSB(h=" + Math.round(hue * 360) + "deg, s=" + outSat.toFixed(2) + ", b=" + outBri.toFixed(2) + ")");
+      debugLog("Waveform accent color: HSB(h=" + Math.round(hue * 360) + "deg, s=" + outSat.toFixed(2) + ", b=" + outBri.toFixed(2) + ")");
     }
     return col;
   }, null);
@@ -2806,7 +3023,7 @@ function stepEqMirror() {
   eqMirrorSilentTicks++;
   if (eqMirrorSilentTicks >= 5 || eqMirrorDisabled) {
     stopEqMirrorTimer();
-    log("Equalizer mode -> Procedural (Dynamic Island mirror inactive)");
+    debugLog("Equalizer mode -> Procedural (Dynamic Island mirror inactive)");
     startProceduralEqualizer();
   }
 }
@@ -2971,7 +3188,7 @@ function probeNativeWaveformReadOnlyOnce() {
       } catch (e) {}
     }
 
-    log("Waveform probe (read-only): classes=[" + (foundClasses.length ? foundClasses.join(",") : "none") + "]" +
+    debugLog("Waveform probe (read-only): classes=[" + (foundClasses.length ? foundClasses.join(",") : "none") + "]" +
       " singletons=[" + (foundSingletons.length ? foundSingletons.join(",") : "none") + "]" +
       " existingMRUWaveformViews=" + existingViewCount);
   });
@@ -3004,7 +3221,7 @@ function startProceduralEqualizer() {
 
   if (!kfMismatch && kfOkCount === eqBars.length) {
     eqActiveMode = "keyframe";
-    log("Equalizer active: mode=CAKeyframeAnimation style=" + styleName + " color=" + colorMode +
+    debugLog("Equalizer active: mode=CAKeyframeAnimation style=" + styleName + " color=" + colorMode +
       " actualDur=[" + kfActualDurs.join(",") + "]");
     return;
   }
@@ -3026,7 +3243,7 @@ function startProceduralEqualizer() {
 
   if (!basicMismatch && basicOkCount === eqBars.length) {
     eqActiveMode = "basic";
-    log("Equalizer active: mode=CABasicAnimation style=" + styleName + " color=" + colorMode +
+    debugLog("Equalizer active: mode=CABasicAnimation style=" + styleName + " color=" + colorMode +
       " actualDur=[" + basicActualDurs.join(",") + "] (kfFallback=" + (kfMismatch ? "durMismatch" : "unavailable") + ")");
     return;
   }
@@ -3043,7 +3260,7 @@ function startProceduralEqualizer() {
   eqFallbackPhaseStep = 0;
   stepEqFallbackTimer();
   eqFallbackTimerStop = every(UI.eqFallbackInterval, () => stepEqFallbackTimer());
-  log("Equalizer active: mode=UIViewTimer style=" + styleName + " color=" + colorMode +
+  debugLog("Equalizer active: mode=UIViewTimer style=" + styleName + " color=" + colorMode +
     " actualDur=[" + UI.eqFallbackInterval + "s/" + UI.eqFallbackAnimDuration + "s]");
 }
 
@@ -3076,7 +3293,7 @@ function syncEqualizerState(shouldAnimate) {
       eqAppliedStyle = prefWaveformStyle();
       applyMirroredAmplitudes(liveMirror.amps);
       eqMirrorTimerStop = every(UI.eqMirrorInterval, () => stepEqMirror());
-      log("Equalizer active: mode=LiveMirror(MRUWaveformView) style=" + eqAppliedStyle + " color=" + prefWaveformColorMode());
+      debugLog("Equalizer active: mode=LiveMirror(MRUWaveformView) style=" + eqAppliedStyle + " color=" + prefWaveformColorMode());
       return;
     }
 
@@ -3243,12 +3460,13 @@ function handleScrubGesture(gesture) {
         setProgressBarExpanded(false, true);
       }
       if (state === 1) {
-        log("[SEEK] Ignored scrub: no active track or duration=0");
+        debugLog("[SEEK] Ignored scrub: no active track or duration=0");
       }
       return;
     }
 
     if (state === 1) { // UIGestureRecognizerStateBegan (fires immediately on touch-down)
+      markUserInteractiveWake();
       isScrubbing = true;
       syncEqualizerState(false); // 0% equalizer CPU while scrubbing
       const r = scrubRatioFromGesture(gesture);
@@ -3290,8 +3508,9 @@ function handleScrubGesture(gesture) {
 function handleScrubTap(gesture) {
   safe("handleScrubTap", () => {
     if (!active || !gesture || isScrubbing) return;
+    markUserInteractiveWake();
     if (!mediaState.hasTrack || !(mediaState.duration > 0)) {
-      log("[SEEK] Ignored tap: no active track or duration=0");
+      debugLog("[SEEK] Ignored tap: no active track or duration=0");
       return;
     }
     const r = scrubRatioFromGesture(gesture);
@@ -3406,7 +3625,6 @@ function layoutCardSubviews(w, h) {
   const trackH = isScrubbing ? UI.progressScrubHeight : UI.progressHeight;
   const trackCenterY = progRowY + UI.timeLabelHeight / 2;
   lastTrackWidth = trackW;
-  lastTrackY = trackCenterY;
 
   if (elapsedLabel) safeCall(elapsedLabel, "setFrame:", [padX, progRowY, eW, UI.timeLabelHeight]);
   if (remainingLabel) safeCall(remainingLabel, "setFrame:", [w - padX - rW, progRowY, rW, UI.timeLabelHeight]);
@@ -3459,7 +3677,6 @@ function applyThemeColors(choice) {
   const fillColor = makeColor(choice, "fill");
   const artBg = makeColor(choice, "artPlaceholderBg");
   const artIconTint = makeColor(choice, "artPlaceholderIcon");
-  const waveColor = makeColor(choice, "waveform");
   const scrimColor = makeColor(choice, "scrim");
   const btnHeroColor = makeColor(choice, "btnHero");
   const btnSideColor = makeColor(choice, "btnSide");
@@ -3896,11 +4113,48 @@ function renderMediaState(artData) {
 }
 
 // ---------------- Attach / Update / Remove ----------------
+function clearLayerAnimations(view) {
+  if (!view) return;
+  const layer = safeCall(view, "layer");
+  if (layer && canCall(layer, "removeAllAnimations")) {
+    safeCall(layer, "removeAllAnimations");
+  }
+}
+
 function detach(reason) {
   safe("detach", () => {
+    stopHeartbeatTimer();
     stopProgressTimer();
     syncEqualizerState(false);
+    stopEqMirrorTimer();
+    stopEqFallbackTimer();
     unregisterObservers();
+    unregisterDarwinObservers();
+
+    // Release gesture recognizers & button target-action links cleanly
+    if (progressHitView) {
+      if (scrubPressGesture && canCall(progressHitView, "removeGestureRecognizer:")) {
+        safeCall(progressHitView, "removeGestureRecognizer:", scrubPressGesture);
+      }
+      if (scrubTapGesture && canCall(progressHitView, "removeGestureRecognizer:")) {
+        safeCall(progressHitView, "removeGestureRecognizer:", scrubTapGesture);
+      }
+    }
+    for (const btn of [prevButton, toggleButton, nextButton]) {
+      if (!btn) continue;
+      clearLayerAnimations(btn);
+      if (canCall(btn, "removeTarget:action:forControlEvents:")) {
+        safeCall(btn, "removeTarget:action:forControlEvents:", null, null, 0xFFFFFFFF);
+      }
+    }
+    for (const bar of eqBars) clearLayerAnimations(bar);
+    clearLayerAnimations(glassBody);
+    clearLayerAnimations(cardView);
+
+    // Release decoded artwork bitmaps before detaching card
+    if (artworkView) safeCall(artworkView, "setImage:", null);
+    if (ambientArtView) safeCall(ambientArtView, "setImage:", null);
+
     if (cardView) {
       safeCall(cardView, "setHidden:", true);
       safeCall(cardView, "removeFromSuperview");
@@ -3929,8 +4183,6 @@ function detach(reason) {
     eqBars = [];
     isWaveformAnimating = false;
     eqActiveMode = "idle";
-    stopEqMirrorTimer();
-    stopEqFallbackTimer();
     eqFallbackPhaseStep = 0;
     eqAppliedTrackKey = "";
     eqAppliedStyle = "";
@@ -3951,10 +4203,23 @@ function detach(reason) {
     nextButton = null;
     lastParentBounds = null;
     lastCardHeight = UI.defaultHeight;
+    currentBlurChoice = "";
+    lastTrackWidth = 0;
     lastRenderedTitle = null;
     lastRenderedArtist = null;
     lastRenderedArtworkKey = "";
     lastRenderedPlaying = null;
+    lastRenderedElapsedText = "";
+    lastRenderedRemainingText = "";
+    lastRenderedFillWidth = -1;
+    refreshDebouncePending = false;
+    mrInFlight = false;
+    lastTrackEndSyncKey = "";
+    heartbeatCounter = 0;
+    homeScreenActive = true;
+    displayOff = false;
+    screenCheckToken++;
+    mediaDirtyWhileSleeping = false;
     isCardVisible = true;
     isPageHidden = false;
     isIdleHidden = false;
@@ -3968,13 +4233,20 @@ function detach(reason) {
     spotlightOverlayActive = false;
     pausedSinceMs = 0;
     autoHideTimerToken++;
-    if (reason) log("Detached (" + reason + ")");
+    autoHideDeadlineMs = 0;
+    startupSummaryLogged = false;
+    if (reason) debugLog("Detached (" + reason + ")");
   });
 }
 
 function attach(reason) {
   return safe("attach", () => {
     if (!active) return false;
+
+    // Prevent duplicate cards or leaked timers if attach() is called while already attached
+    if (cardView) {
+      detach(null);
+    }
 
     const found = findParentView();
     if (!found || !found.view) {
@@ -4016,9 +4288,11 @@ function attach(reason) {
       parentView = parent;
       cardView = card;
       isCardVisible = true; // matches freshly built card (alpha=1, userInteractionEnabled=true)
+      homeScreenActive = true;
+      displayOff = !isScreenOnAndUnlocked();
       lastParentBounds = safeCall(rootFolderView, "bounds");
       const parentFrame = safeCall(parent, "frame");
-      log("View add SUCCESS (" + reason + "): parent=" + actualParentClass +
+      debugLog("View add SUCCESS (" + reason + "): parent=" + actualParentClass +
         " parentFrame=" + JSON.stringify(parentFrame) +
         " cardFrame=" + JSON.stringify(frame) +
         " (" + resolved.detail + ")");
@@ -4028,7 +4302,16 @@ function attach(reason) {
       registerObserversAndHooks();
       reconcileStaleOverlayFlags();
       applyCardPageVisibility("attach", false);
+      startHeartbeatTimer();
       refreshMedia("attach", true);
+
+      if (!startupSummaryLogged) {
+        startupSummaryLogged = true;
+        const mLabel = (typeof newClass === "function") ? "resident" : "bridge";
+        const devLabel = device ? (device.model + " iOS " + device.system) : "unknown device";
+        log("HomeNowPlaying v" + VERSION + " ready [" + mLabel + "] | material=" + activeMaterialKind +
+          " | hooks=" + installedHookKeys.size + " | " + devLabel);
+      }
       return true;
     }
 
@@ -4071,6 +4354,9 @@ function updateLayoutAndStyle(force) {
       // Transform-safe geometry update (uses bounds + center instead of setFrame:)
       setViewGeometrySafe(cardView, frame);
       layoutCardSubviews(frame[2], frame[3]);
+      if (!isCardVisible) {
+        safeCall(cardView, "setTransform:", [1, 0, 0, 1, 0, computeCardSlideOffY()]);
+      }
       lastParentBounds = b;
     }
 
@@ -4084,7 +4370,7 @@ function updateLayoutAndStyle(force) {
 initMediaRemoteBridge();
 const mcProbe = getMediaController();
 const modeLabel = (typeof newClass === "function") ? "resident" : "bridge";
-log("Starting HomeNowPlaying v" + VERSION + " [" + modeLabel + "] on " +
+debugLog("Starting HomeNowPlaying v" + VERSION + " [" + modeLabel + "] on " +
   (device ? (device.model + " iOS " + device.system + " (" + device.width + "x" + device.height + " @" + device.scale + "x)") : "unknown device") +
   " | APIs: SBMediaController=" + (mcProbe ? "yes" : "no") +
   ", MRGetInfo=" + (mrHasGetInfo ? "yes" : "no") +
@@ -4092,55 +4378,20 @@ log("Starting HomeNowPlaying v" + VERSION + " [" + modeLabel + "] on " +
 
 if (!attach("start")) {
   after(1.5, () => {
-    if (active && !cardView) attach("retry-1.5s");
+    if (!active || cardView) return;
+    if (!attach("retry-1.5s")) {
+      after(4.0, () => {
+        if (!active || cardView) return;
+        if (!attach("retry-5.5s")) {
+          startHeartbeatTimer();
+        }
+      });
+    }
   });
 }
 
-// Low-frequency maintenance heartbeat (6s fallback only; respects 0.5s page-hook cooldown & never redraws steady-state card).
-every(6, () => {
-  if (!active) return;
-  heartbeatCounter++;
-
-  // If detached, try reattaching
-  if (!cardView || !parentView) {
-    attach("heartbeat");
-    return;
-  }
-
-  // Respect 0.5s cooldown after any recent page/overlay hook before running fallback reconciliation
-  if ((Date.now() - lastPageHookMs) >= 500) {
-    reconcileStaleOverlayFlags();
-    applyCardPageVisibility("heartbeat", true);
-  }
-
-  // Catch auto-hide elapsed while device slept or screen was off (decoupled from page visibility)
-  if (!mediaState.isPlaying && !isIdleHidden && pausedSinceMs > 0) {
-    const mins = prefNumber("autoHideMinutes", 0, 30, UI.defaultAutoHideMinutes);
-    if (mins > 0 && (Date.now() - pausedSinceMs) >= mins * 60000) {
-      isIdleHidden = true;
-      log("Auto-hide triggered (heartbeat) after " + mins + " min paused/idle");
-      applyCardVisibility("heartbeat", "autoHide:paused", true);
-    }
-  }
-
-  const visible = isHomeScreenVisible();
-  if (!visible) {
-    stopProgressTimer();
-    syncEqualizerState(false);
-    return;
-  }
-
-  updateLayoutAndStyle(false);
-  const syncEvery = mediaState.isPlaying ? 2 : 3;
-  if (heartbeatCounter % syncEvery === 0) {
-    refreshMedia("heartbeat", true);
-  } else {
-    syncProgressTimerState();
-  }
-});
-
 onPrefs(() => {
-  log("Prefs changed: updating card layout/style/waveform/auto-hide");
+  debugLog("Prefs changed: updating card layout/style/waveform/auto-hide");
   updateLayoutAndStyle(true);
   applyWaveformBarColor(currentBlurChoice);
   if (isWaveformAnimating && prefWaveformStyle() !== eqAppliedStyle) {
@@ -4156,19 +4407,24 @@ onPrefs(() => {
 onSwitch(on => {
   active = !!on;
   if (active) {
-    log("Switched ON");
+    debugLog("Switched ON");
     lastLoggedSignature = "";
     pausedSinceMs = 0;
     isIdleHidden = false;
     autoHideTimerToken++;
+    autoHideDeadlineMs = 0;
+    mediaDirtyWhileSleeping = false;
+    homeScreenActive = true;
+    displayOff = !isScreenOnAndUnlocked();
     if (!cardView) attach("switch-on");
     else {
       registerObserversAndHooks();
       updateLayoutAndStyle(true);
+      startHeartbeatTimer();
       refreshMedia("switch-on", true);
     }
   } else {
-    log("Switched OFF");
+    debugLog("Switched OFF");
     detach("switch-off");
   }
 });

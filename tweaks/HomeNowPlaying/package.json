@@ -1,10 +1,10 @@
 {
   "id": "com.kzlooo.homenowplaying",
   "name": "HomeNowPlaying",
-  "version": "0.4.11",
+  "version": "1.0.1",
   "author": "kzlOOO",
   "section": "Home Screen",
-  "description": "Ultra-clear iOS 27 Liquid Glass Now Playing card with Dynamic Island waveform mirroring, asymmetric musical 6-bar equalizer with artwork accent colors, interactive seek bar, and multi-API track skip.",
+  "description": "Native iOS 27 Liquid Glass Now Playing card for the Home Screen dock area with Dynamic Island waveform mirroring, musical 6-bar equalizer with artwork accent colors, interactive seek bar, multi-API playback controls, and battery-optimized sleep lifecycle.",
   "prefs": [
     {
       "key": "cardHeight",
@@ -44,7 +44,7 @@
     },
     {
       "key": "autoHideMinutes",
-      "title": "Auto-hide when paused (min, 0 = off)",
+      "title": "Auto-hide when paused (minutes, 0 = Off)",
       "kind": "slider",
       "default": 3,
       "min": 0,
@@ -53,7 +53,7 @@
     },
     {
       "key": "blurStyle",
-      "title": "Glass / Blur style",
+      "title": "Background glass style",
       "kind": "choice",
       "default": "Liquid Glass",
       "options": [
@@ -67,7 +67,7 @@
     },
     {
       "key": "waveformStyle",
-      "title": "Waveform style",
+      "title": "Waveform motion",
       "kind": "choice",
       "default": "Balanced",
       "options": [
@@ -87,8 +87,14 @@
       ]
     },
     {
+      "key": "debugLogging",
+      "title": "Debug logging",
+      "kind": "switch",
+      "default": false
+    },
+    {
       "key": "note1",
-      "title": "v0.4.11: Live Dynamic Island MRUWaveformView read-only mirroring, asymmetric attack/release CAKeyframeAnimation phrases, artwork accent color, and Waveform Style/Color prefs.",
+      "title": "v1.0.1: Hardened sleep/wake recovery, true in-app/screen-off media sleep, deduplicated auto-hide timers, zero-flicker artwork cache, and silent selector hook checks.",
       "kind": "note"
     }
   ]
