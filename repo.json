@@ -5,12 +5,12 @@
     {
       "id": "com.kzlooo.homenowplaying",
       "name": "HomeNowPlaying",
-      "version": "0.4.9",
+      "version": "0.4.10",
       "author": "kzlOOO",
-      "description": "Ultra-clear iOS 27 Liquid Glass Now Playing card with minimal single-source hooks, flicker-free bottom slide (alpha 1.0), calm verified 6-bar equalizer, interactive seek bar, and multi-API track skip.",
+      "description": "Ultra-clear iOS 27 Liquid Glass Now Playing card with flicker-free bottom slide, golden-ratio 6-bar equalizer (24pt/21pt BPM 110-130), interactive seek bar, and multi-API track skip.",
       "section": "Home Screen",
-      "file": "packages/com.kzlooo.homenowplaying-0.4.9.json",
-      "sha256": "5269fe44652030540160a6468da00526372fd7b8db9f9dca3e73636c545379ce"
+      "file": "packages/com.kzlooo.homenowplaying-0.4.10.json",
+      "sha256": "2e680c48f107675962d21f19c5cf7d9450dd4b706ff4abb3e2f66fa65df131ae"
     }
   ]
 }

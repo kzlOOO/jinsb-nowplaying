@@ -1,10 +1,10 @@
 {
   "id": "com.kzlooo.homenowplaying",
   "name": "HomeNowPlaying",
-  "version": "0.4.9",
+  "version": "0.4.10",
   "author": "kzlOOO",
   "section": "Home Screen",
-  "description": "Ultra-clear iOS 27 Liquid Glass Now Playing card with minimal single-source hooks, flicker-free bottom slide (alpha 1.0), calm verified 6-bar equalizer, interactive seek bar, and multi-API track skip.",
+  "description": "Ultra-clear iOS 27 Liquid Glass Now Playing card with flicker-free bottom slide, golden-ratio 6-bar equalizer (24pt/21pt BPM 110-130), interactive seek bar, and multi-API track skip.",
   "prefs": [
     {
       "key": "cardHeight",
@@ -67,7 +67,7 @@
     },
     {
       "key": "note1",
-      "title": "v0.4.9: Cleaned up duplicate hooks to SBRootFolderView single-source, removed todayViewController.view false positive, alpha-1.0 bottom slide, and verified CABasicAnimation/UIViewTimer calm 15pt equalizer.",
+      "title": "v0.4.10: Golden-ratio 24pt/21pt 6-bar equalizer tuned to BPM 110-130 with actualDur readback, plus read-only MRUWaveform diagnostic probe.",
       "kind": "note"
     }
   ]

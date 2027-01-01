@@ -1,15 +1,16 @@
-// HomeNowPlaying (v0.4.9) for jinsb
+// HomeNowPlaying (v0.4.10) for jinsb
 // Target: iPhone 17 Pro / iOS 27.2.1 (SpringBoard Home Screen Page 1 dock area)
 // Native iOS 27 Liquid Glass Now Playing card:
 //   - Attached directly to SBRootFolderView for guaranteed button & scrub bar hit-testing
 //   - Minimal single-source hooks (SBRootFolderView 4 scroll hooks + verified live properties only; zero hook conflicts)
 //   - Flicker-free bottom-edge slide (transform.translationY, alpha=1.0 always) + predictive Page 1 lock
 //   - Pure UIGlassEffect (zero duplicate custom rim/shadow) with MTMaterialView / UIBlurEffect fallbacks
-//   - Calm verified CABasicAnimation 6-bar equalizer (15pt max, 0.68-1.15s half-cycle) with UIView timer auto-fallback
+//   - Golden-ratio 6-bar equalizer (24pt host, 21pt max bars, BPM 110-130 coprime cycles, actualDur readback + timer fallback)
+//   - Read-only non-destructive probe for native MRUWaveform classes & existing views (zero alloc/init)
 //   - Multi-tier track skip (SBMediaController / MediaRemote / MPMusicPlayerController) + interactive seek bar
 // Compatible with both resident mode (resident.js) and bridge mode (Script.m).
 
-const VERSION = "0.4.9";
+const VERSION = "0.4.10";
 const TAG = 0x484E50;          // "HNP" (4738640)
 const BTN_PREV_TAG = 0x484E51;
 const BTN_TOGGLE_TAG = 0x484E52;
@@ -78,34 +79,34 @@ const UI = {
   artistHeight: 19,
   titleArtistGap: 2.5,         // tight Apple typography spacing (2..3pt)
 
-  // Calm 6-bar Equalizer (15pt max height, 2.5pt rounded capsules, 3pt resting dots)
-  // Uses verified CABasicAnimation("transform.scale.y", autoreverses=true, 0.68..1.15s half-cycle -> 1.36..2.30s round-trip)
-  // with actual duration readback; auto-switches to calm 0.38s UIView timer if CA duration is ignored by bridge.
+  // Golden-ratio 6-bar Equalizer (24pt host, 21pt max bars, 2.5pt rounded capsules, ~3.4pt resting dots)
+  // Uses verified CABasicAnimation("transform.scale.y", autoreverses=true, 0.37..0.56s half-cycle -> 0.74..1.12s round-trip)
+  // tuned to BPM 110-130 feel with actual duration readback; auto-falls back to 0.26s UIView timer if CA duration mismatches.
   eqBarCount: 6,
   eqBarWidth: 2.5,
   eqBarGap: 2.2,
-  eqHeight: 17,
-  eqBaseHeight: 15,            // 15pt max bar height scaled symmetrically via anchorPoint (0.5, 0.5)
-  eqPausedScaleY: 0.20,        // 3.0pt resting dot when paused
-  eqPlayingRestScaleY: 0.42,   // calm mid-height model transform while playing
-  eqAlphaPlaying: 0.74,        // translucent vibrancy presence
+  eqHeight: 24,                // 24pt container height (clipsToBounds = false)
+  eqBaseHeight: 21,            // 20..21pt max bar height scaled symmetrically via anchorPoint (0.5, 0.5)
+  eqPausedScaleY: 0.16,        // ~3.36pt resting dot when paused
+  eqPlayingRestScaleY: 0.48,   // mid-height model transform while playing
+  eqAlphaPlaying: 0.78,        // lively translucent vibrancy presence
   eqAlphaPaused: 0.24,
   eqPauseAnimDuration: 0.22,
-  eqFallbackInterval: 0.38,    // calm 0.38s timer fallback if CA setDuration: mismatches
-  eqFallbackAnimDuration: 0.36,
+  eqFallbackInterval: 0.26,    // 0.24..0.28s timer fallback if CA setDuration: mismatches
+  eqFallbackAnimDuration: 0.24,
   eqBarsSpec: [
-    // Bar 0 (left outer): 0.22..0.45, 0.85s half-cycle (1.70s round-trip)
-    { minScale: 0.22, maxScale: 0.45, duration: 0.85, timeOffset: 0.00 },
-    // Bar 1 (left mid): 0.25..0.62, 1.02s half-cycle (2.04s round-trip)
-    { minScale: 0.25, maxScale: 0.62, duration: 1.02, timeOffset: 0.35 },
-    // Bar 2 (center-left): 0.28..0.80, 1.15s half-cycle (2.30s round-trip)
-    { minScale: 0.28, maxScale: 0.80, duration: 1.15, timeOffset: 0.72 },
-    // Bar 3 (center-right): 0.28..0.78, 0.68s half-cycle (1.36s round-trip)
-    { minScale: 0.28, maxScale: 0.78, duration: 0.68, timeOffset: 0.18 },
-    // Bar 4 (right mid): 0.25..0.60, 0.94s half-cycle (1.88s round-trip)
-    { minScale: 0.25, maxScale: 0.60, duration: 0.94, timeOffset: 0.56 },
-    // Bar 5 (right outer): 0.22..0.44, 0.76s half-cycle (1.52s round-trip)
-    { minScale: 0.22, maxScale: 0.44, duration: 0.76, timeOffset: 0.92 }
+    // Bar 0 (outer left): 0.20..0.62, 0.37s half-cycle (0.74s round-trip)
+    { minScale: 0.20, maxScale: 0.62, duration: 0.37, timeOffset: 0.00 },
+    // Bar 1 (mid left): 0.24..0.84, 0.52s half-cycle (1.04s round-trip)
+    { minScale: 0.24, maxScale: 0.84, duration: 0.52, timeOffset: 0.23 },
+    // Bar 2 (center left): 0.28..1.00, 0.41s half-cycle (0.82s round-trip)
+    { minScale: 0.28, maxScale: 1.00, duration: 0.41, timeOffset: 0.49 },
+    // Bar 3 (center right): 0.28..1.00, 0.47s half-cycle (0.94s round-trip)
+    { minScale: 0.28, maxScale: 1.00, duration: 0.47, timeOffset: 0.14 },
+    // Bar 4 (mid right): 0.24..0.84, 0.56s half-cycle (1.12s round-trip)
+    { minScale: 0.24, maxScale: 0.84, duration: 0.56, timeOffset: 0.38 },
+    // Bar 5 (outer right): 0.20..0.62, 0.39s half-cycle (0.78s round-trip)
+    { minScale: 0.20, maxScale: 0.62, duration: 0.39, timeOffset: 0.61 }
   ],
 
   // Middle row: interactive vibrancy capsule progress bar + restrained monospaced time labels
@@ -199,6 +200,7 @@ let eqFallbackPhaseStep = 0;
 let eqTrackSeed = 0;
 let eqAppliedTrackKey = "";
 let mcControlsProbed = false;
+let nativeWaveformProbed = false;
 let elapsedLabel = null;
 let remainingLabel = null;
 let progressHitView = null;  // 30pt tall interactive touch target for tap & drag scrubbing
@@ -2533,6 +2535,39 @@ function applyBarBasicAnimation(bar, spec, barIndex) {
   }, { ok: false, actualDur: NaN, durMismatch: false });
 }
 
+// Read-only non-destructive probe for native MediaControls waveform classes & existing views.
+// STRICTLY NO alloc/init, NO dlopen, NO mutating calls — diagnostics log only.
+function probeNativeWaveformReadOnlyOnce() {
+  if (nativeWaveformProbed) return;
+  nativeWaveformProbed = true;
+  safe("probeNativeWaveformRO", () => {
+    const targetClasses = ["MRUWaveformController", "MRUWaveformDataSource", "MRUWaveformView"];
+    const singletonSels = ["sharedInstance", "sharedController", "sharedDataSource", "defaultDataSource", "currentController"];
+    const foundClasses = [];
+    const foundSingletons = [];
+
+    for (const cname of targetClasses) {
+      const K = safeClass(cname);
+      if (!K) continue;
+      foundClasses.push(cname);
+      const hits = singletonSels.filter(s => canCall(K, s));
+      if (hits.length) foundSingletons.push(cname + "[" + hits.join(",") + "]");
+    }
+
+    let existingViewCount = 0;
+    if (foundClasses.includes("MRUWaveformView") && typeof views === "function") {
+      try {
+        const list = views("MRUWaveformView");
+        if (Array.isArray(list)) existingViewCount = list.length;
+      } catch (e) {}
+    }
+
+    log("Waveform probe (read-only): classes=[" + (foundClasses.length ? foundClasses.join(",") : "none") + "]" +
+      " singletons=[" + (foundSingletons.length ? foundSingletons.join(",") : "none") + "]" +
+      " existingMRUWaveformViews=" + existingViewCount);
+  });
+}
+
 function syncEqualizerState(shouldAnimate) {
   if (!eqContainer || !eqBars.length) return;
   const want = !!shouldAnimate;
@@ -2562,9 +2597,9 @@ function syncEqualizerState(shouldAnimate) {
     isWaveformAnimating = true;
 
     if (!sawDurMismatch && okCount === eqBars.length) {
-      log("Equalizer active: CABasicAnimation (actualDur=[" + actualDurs.join(",") + "])");
+      log("Equalizer active: mode=CABasicAnimation actualDur=[" + actualDurs.join(",") + "]");
     } else {
-      // Remove any mismatched CA animations and switch cleanly to calm 0.38s UIView timer
+      // Remove any mismatched CA animations and switch cleanly to 0.26s UIView timer
       safe("eqClearForFallback", () => {
         for (const bar of eqBars) {
           if (!bar) continue;
@@ -2575,8 +2610,8 @@ function syncEqualizerState(shouldAnimate) {
       eqFallbackPhaseStep = 0;
       stepEqFallbackTimer();
       eqFallbackTimerStop = every(UI.eqFallbackInterval, () => stepEqFallbackTimer());
-      log("Equalizer active: UIViewTimer fallback (interval=" + UI.eqFallbackInterval + "s, animDur=" +
-        UI.eqFallbackAnimDuration + "s, reason=" + (sawDurMismatch ? "caDurMismatch:" + actualDurs.join(",") : "caUnavailable") + ")");
+      log("Equalizer active: mode=UIViewTimer actualDur=[" + UI.eqFallbackInterval + "s/" + UI.eqFallbackAnimDuration + "s]" +
+        " (reason=" + (sawDurMismatch ? "caDurMismatch:" + actualDurs.join(",") : "caUnavailable") + ")");
     }
   } else {
     isWaveformAnimating = false;
@@ -2587,7 +2622,7 @@ function syncEqualizerState(shouldAnimate) {
         const layer = safeCall(bar, "layer");
         if (layer) safeCall(layer, "removeAnimationForKey:", EQ_ANIM_KEY);
       }
-      // Smoothly collapse to 3.0pt resting dots (scale.y = 0.20) when paused/hidden
+      // Smoothly collapse to ~3.4pt resting dots (scale.y = 0.16) when paused/hidden
       setEqBarsScale(UI.eqPausedScaleY, UI.eqAlphaPaused, true);
     });
   }
@@ -3506,6 +3541,7 @@ function attach(reason) {
         " cardFrame=" + JSON.stringify(frame) +
         " (" + resolved.detail + ")");
       probeMediaControlSelectorsOnce();
+      probeNativeWaveformReadOnlyOnce();
       probeVisibilityAPIsOnce();
       registerObserversAndHooks();
       reconcileStaleOverlayFlags();
