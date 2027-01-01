@@ -1,16 +1,15 @@
-// HomeNowPlaying (v0.4.0) for jinsb
+// HomeNowPlaying (v0.4.1) for jinsb
 // Target: iPhone 17 Pro / iOS 27.2.1 (SpringBoard Home Screen Page 1 dock area)
 // Liquid Glass / Apple Music inspired Now Playing card:
-//   - Visible ONLY on Home Screen Page 1 (follows SBIconScrollView when dock area is covered,
-//     plus hides automatically on Today View, Page 2+, App Library, Spotlight, and open folders)
+//   - Attached directly to SBRootFolderView for guaranteed button hit-testing
+//   - Zero per-frame scroll hooks (lag-free 120Hz swipes) + flicker-free cached visibility transitions
+//   - Visible only on Home Screen Page 1 (auto-hides on Today View, Page 2+, App Library, Spotlight, open folders)
+//   - Configurable Auto-Hide when paused / idle (autoHideMinutes, default 3 min, 0 = off)
 //   - Ultra-thin dark glass blur + ambient artwork color bleed + directional specular rim + soft shadow
-//   - Concentric rounded geometry (card 32pt, padding 18pt, artwork 14pt) with soft artwork drop shadow
-//   - Delicate 6-bar GPU CoreAnimation equalizer
-//   - Vibrancy capsule progress bar + compact monospaced Semibold elapsed/remaining labels
-//   - Hierarchical playback buttons with tactile CASpringAnimation (0.85 -> 1.0) press feedback
+//   - Delicate 6-bar GPU CoreAnimation equalizer + vibrancy progress bar + CASpringAnimation buttons
 // Compatible with both resident mode (resident.js) and bridge mode (Script.m).
 
-const VERSION = "0.4.0";
+const VERSION = "0.4.1";
 const TAG = 0x484E50;          // "HNP" (4738640)
 const BTN_PREV_TAG = 0x484E51;
 const BTN_TOGGLE_TAG = 0x484E52;
@@ -117,7 +116,11 @@ const UI = {
   buttonPressScale: 0.85,      // tactile press scale (0.85 -> 1.0 spring)
   buttonPressDownDuration: 0.08,
   buttonSpringStiffness: 380.0,
-  buttonSpringDamping: 18.0
+  buttonSpringDamping: 18.0,
+
+  // Visibility fade & Auto-Hide defaults
+  fadeAnimationDuration: 0.20,
+  defaultAutoHideMinutes: 3    // 0 = disabled
 };
 
 const BLUR_STYLES = {
@@ -145,11 +148,9 @@ const MR_CMD_PREV = 5;   // kMRPreviousTrack
 
 let active = true;
 let rootFolderView = null;   // SBRootFolderView (Home Screen root container)
-let homeScrollView = null;   // SBIconScrollView (horizontal page scroll view)
-let parentView = null;       // actual superview of cardView (SBIconScrollView or SBRootFolderView fallback)
-let attachMode = "none";     // "scroll-follow" | "root-fallback" | "none"
+let homeScrollView = null;   // SBIconScrollView (read-only reference for Page 1 offset checks)
+let parentView = null;       // direct superview of cardView (SBRootFolderView)
 let page1X = 0;              // Page 1 horizontal origin inside homeScrollView
-let scrollFrameOriginY = 0;  // homeScrollView frame.origin.y inside rootFolderView
 let cardView = null;         // outer shadow host (clipsToBounds = false)
 let glassBody = null;        // inner clipped continuous-curve glass surface
 let ambientArtView = null;   // diffused artwork color bleed behind blur
@@ -176,10 +177,9 @@ let lastParentBounds = null;
 let currentBlurChoice = "";
 let lastTrackWidth = 0;
 
-// Visibility / overlay tracking (Page 1 only)
-let cardAllowedVisible = true;
+// Visibility / overlay tracking (Page 1 only, cached to prevent flicker)
+let isCardVisible = true;
 let lastVisibilityLogKey = "";
-let lastScrollHookMs = 0;
 let scrollNotifTargetBound = false;
 const overlayFlags = {
   today: false,
@@ -187,6 +187,11 @@ const overlayFlags = {
   spotlight: false
 };
 let detectedProbesLogged = false;
+
+// Auto-Hide when paused / idle
+let pausedSinceMs = 0;
+let autoHidden = false;
+let autoHideTimerToken = 0;
 
 // Event / target / bridge handles
 let actionTarget = null;
@@ -715,49 +720,28 @@ function evaluateHomePage1State() {
       return { visible: false, reason: "folder:SBRootFolderController" };
     }
 
-    // 5. Scroll position & page index check
+    // 5. Scroll position & page index check (read-only; evaluated at low-frequency events only)
     if (homeScrollView) {
       const off = safeCall(homeScrollView, "contentOffset");
-      const sb = safeCall(homeScrollView, "bounds");
-      const pageW = (isValidRect(sb) && sb[2] > 100) ? sb[2] : 390;
-      const dragging = !!(safeCall(homeScrollView, "isDragging") || safeCall(homeScrollView, "isDecelerating"));
-
       if (Array.isArray(off) && off.length >= 2 && Number.isFinite(off[0])) {
         const ox = off[0];
-        // Left of Page 1 = Today View overscroll or leading Today View page
-        if (ox < page1X - 10) {
+        if (ox < page1X - 12) {
           return { visible: false, reason: "today:scrollOffset(ox=" + Math.round(ox) + ",page1X=" + Math.round(page1X) + ")" };
         }
-        if (attachMode === "scroll-follow") {
-          // Card scrolls naturally with Page 1 inside SBIconScrollView; once fully off Page 1 (Page 2+),
-          // mark hidden to stop timers/equalizer and disable touches.
-          if (!dragging && Math.abs(ox - page1X) > pageW * 0.5) {
-            return { visible: false, reason: "page2+:scrollOffset(ox=" + Math.round(ox) + ",page1X=" + Math.round(page1X) + ")" };
-          }
-          if (ox >= page1X + pageW * 0.95) {
-            return { visible: false, reason: "page2+:scrollOffscreen(ox=" + Math.round(ox) + ")" };
-          }
-        } else {
-          // Root-fallback mode: hide whenever scrolled away from Page 1
-          if (Math.abs(ox - page1X) > 12) {
-            return { visible: false, reason: "page2+:rootFallbackOffset(ox=" + Math.round(ox) + ",page1X=" + Math.round(page1X) + ")" };
-          }
+        if (Math.abs(ox - page1X) > 24) {
+          return { visible: false, reason: "page2+:scrollOffset(ox=" + Math.round(ox) + ",page1X=" + Math.round(page1X) + ")" };
         }
       }
     }
 
     if (rfv && canCall(rfv, "currentPageIndex") && canCall(rfv, "firstIconPageIndex")) {
-      const dragging = homeScrollView && !!(safeCall(homeScrollView, "isDragging") || safeCall(homeScrollView, "isDecelerating"));
       const curIdx = toSafeNumber(safeCall(rfv, "currentPageIndex"), NaN);
       const firstIdx = toSafeNumber(safeCall(rfv, "firstIconPageIndex"), NaN);
       if (Number.isFinite(curIdx) && Number.isFinite(firstIdx) && curIdx !== firstIdx) {
         if (curIdx < firstIdx) {
           return { visible: false, reason: "today:pageIndex(" + curIdx + "<" + firstIdx + ")" };
         }
-        // In scroll-follow mode while dragging back toward Page 1, allow card to stay visible during slide
-        if (attachMode !== "scroll-follow" || !dragging) {
-          return { visible: false, reason: "page2+:pageIndex(" + curIdx + "!=" + firstIdx + ")" };
-        }
+        return { visible: false, reason: "page2+:pageIndex(" + curIdx + "!=" + firstIdx + ")" };
       }
     }
 
@@ -765,40 +749,101 @@ function evaluateHomePage1State() {
   }, { visible: true, reason: "eval-fallback" });
 }
 
+// Auto-Hide manager: hides card after `autoHideMinutes` of pause/idle; resets & shows immediately on play.
+function updateAutoHideState(trigger, animated) {
+  safe("autoHide", () => {
+    const mins = prefNumber("autoHideMinutes", 0, 30, UI.defaultAutoHideMinutes);
+
+    if (mediaState.isPlaying) {
+      const wasAutoHidden = autoHidden;
+      pausedSinceMs = 0;
+      autoHideTimerToken++;
+      autoHidden = false;
+      if (wasAutoHidden) {
+        log("Auto-hide cleared: playback resumed");
+      }
+      applyCardPageVisibility(trigger || "play-resume", animated !== false);
+      return;
+    }
+
+    if (mins <= 0) {
+      autoHideTimerToken++;
+      if (autoHidden) {
+        autoHidden = false;
+        log("Auto-hide disabled (0 min): restoring card");
+      }
+      applyCardPageVisibility(trigger || "autoHide-off", animated !== false);
+      return;
+    }
+
+    if (pausedSinceMs <= 0) {
+      pausedSinceMs = Date.now();
+    }
+
+    const timeoutMs = mins * 60000;
+    const elapsedMs = Date.now() - pausedSinceMs;
+    if (elapsedMs >= timeoutMs) {
+      autoHideTimerToken++;
+      if (!autoHidden) {
+        autoHidden = true;
+        log("Auto-hide triggered after " + mins + " min paused/idle");
+      }
+      applyCardPageVisibility(trigger || "autoHide-timeout", animated !== false);
+    } else {
+      autoHidden = false;
+      const token = ++autoHideTimerToken;
+      const waitSec = Math.max(0.5, (timeoutMs - elapsedMs) / 1000);
+      after(waitSec, () => {
+        if (!active || token !== autoHideTimerToken) return;
+        updateAutoHideState("autoHide-timer", true);
+      });
+      applyCardPageVisibility(trigger || "autoHide-armed", animated !== false);
+    }
+  });
+}
+
+// Flicker-free visibility controller: strictly caches isCardVisible and NEVER touches alpha/frame
+// unless visibility state actually transitions.
 function applyCardPageVisibility(trigger, animated) {
   if (!cardView) return;
   safe("applyVisibility", () => {
-    const state = evaluateHomePage1State();
-    const shouldShow = active && state.visible;
-    const logKey = (shouldShow ? "SHOW" : "HIDE") + "|" + state.reason;
+    const pageState = evaluateHomePage1State();
+    const shouldShow = active && pageState.visible && !autoHidden;
+    const reason = !pageState.visible ? pageState.reason : (autoHidden ? "autoHide:paused" : "home-page1");
+    const logKey = (shouldShow ? "SHOW" : "HIDE") + "|" + reason;
 
     if (logKey !== lastVisibilityLogKey) {
       lastVisibilityLogKey = logKey;
       log("Visibility -> " + (shouldShow ? "VISIBLE" : "HIDDEN") +
-        " [reason=" + state.reason + ", trigger=" + trigger + ", mode=" + attachMode + "]");
+        " [reason=" + reason + ", trigger=" + trigger + "]");
     }
 
-    if (cardAllowedVisible !== shouldShow) {
-      cardAllowedVisible = shouldShow;
-      const UIV = animated ? safeClass("UIView") : null;
-      const canAnim = !!(UIV && canCall(UIV, "beginAnimations:context:") &&
-        canCall(UIV, "setAnimationDuration:") && canCall(UIV, "commitAnimations"));
-      if (canAnim) {
-        safeCall(UIV, "beginAnimations:context:", null, null);
-        safeCall(UIV, "setAnimationDuration:", shouldShow ? 0.18 : 0.12);
-      }
-      safeCall(cardView, "setAlpha:", shouldShow ? 1.0 : 0.0);
-      safeCall(cardView, "setUserInteractionEnabled:", shouldShow);
-      if (canAnim) safeCall(UIV, "commitAnimations");
-    } else {
-      // Ensure alpha / interaction stay in sync
-      const curAlpha = safeCall(cardView, "alpha");
-      if (shouldShow && typeof curAlpha === "number" && curAlpha < 0.99) {
-        safeCall(cardView, "setAlpha:", 1.0);
-        safeCall(cardView, "setUserInteractionEnabled:", true);
-      } else if (!shouldShow && typeof curAlpha === "number" && curAlpha > 0.01) {
-        safeCall(cardView, "setAlpha:", 0.0);
-        safeCall(cardView, "setUserInteractionEnabled:", false);
+    // Strict cache check: if visible state did not change, do NOT touch alpha, frame, or animations!
+    if (shouldShow === isCardVisible) {
+      syncProgressTimerState();
+      return;
+    }
+
+    isCardVisible = shouldShow;
+    safeCall(cardView, "setUserInteractionEnabled:", shouldShow);
+
+    const UIV = animated ? safeClass("UIView") : null;
+    const canAnim = !!(UIV && canCall(UIV, "beginAnimations:context:") &&
+      canCall(UIV, "setAnimationDuration:") && canCall(UIV, "commitAnimations"));
+    if (canAnim) {
+      safeCall(UIV, "beginAnimations:context:", null, null);
+      safeCall(UIV, "setAnimationDuration:", UI.fadeAnimationDuration);
+    }
+    safeCall(cardView, "setAlpha:", shouldShow ? 1.0 : 0.0);
+    if (canAnim) safeCall(UIV, "commitAnimations");
+
+    if (shouldShow && parentView) {
+      const subs = safeCall(parentView, "subviews");
+      if (Array.isArray(subs) && subs.length > 0) {
+        const lastSub = subs[subs.length - 1];
+        if (!lastSub || safeCall(lastSub, "tag") !== TAG) {
+          safeCall(parentView, "bringSubviewToFront:", cardView);
+        }
       }
     }
 
@@ -844,7 +889,7 @@ function reconcileStaleOverlayFlags() {
 
 // ---------------- Visibility & power-saving helpers ----------------
 function isHomeScreenVisible() {
-  if (!active || displayOff || !cardView || !parentView || !cardAllowedVisible) return false;
+  if (!active || displayOff || !cardView || !parentView || !isCardVisible) return false;
   return safe("visibility", () => {
     if (safeCall(cardView, "isHidden")) return false;
     const cAlpha = safeCall(cardView, "alpha");
@@ -1076,7 +1121,7 @@ function applyMediaInfo(info, apiName, mcHint) {
     }
 
     renderMediaState(artBytes > 0 ? artData : null);
-    syncProgressTimerState();
+    updateAutoHideState("media-update", true);
   });
 }
 
@@ -1332,14 +1377,13 @@ function registerObserversAndHooks() {
     });
   }
 
-  // Bind UIScrollView drag/deceleration notifications to homeScrollView (confirmed in iOS 27.2.1 Cylinder)
+  // Bind end-of-scroll notifications ONLY (no per-frame or start-of-drag flicker/lag)
   if (target && homeScrollView && !scrollNotifTargetBound) {
     safe("registerScrollNotifs", () => {
       const NC = safeClass("NSNotificationCenter");
       const nc = NC ? safeCall(NC, "defaultCenter") : null;
       if (!nc) return;
       const scrollNames = [
-        "_UIScrollViewWillBeginDraggingNotification",
         "_UIScrollViewDidEndDraggingNotification",
         "_UIScrollViewDidEndDeceleratingNotification",
         "_UIScrollViewAnimationEndedNotification"
@@ -1387,16 +1431,8 @@ function registerObserversAndHooks() {
       syncEqualizerState(false);
     });
 
-    // Scroll & page change hooks (scrollViewDidScroll: throttled to avoid 120Hz jank)
-    tryHook("SBRootFolderView", "scrollViewDidScroll:", (self, orig, sv) => {
-      orig();
-      if (!active || !cardView) return;
-      const now = Date.now();
-      if (now - lastScrollHookMs < 60) return;
-      lastScrollHookMs = now;
-      applyCardPageVisibility("scroll", false);
-    });
-    tryHook("SBRootFolderView", "scrollViewDidEndDecelerating:", (self, orig, sv) => {
+    // Low-frequency end-of-scroll & page-change hooks ONLY (NO scrollViewDidScroll: per-frame hook!)
+    tryHook("SBRootFolderView", "scrollViewDidEndDecelerating:", (self, orig) => {
       orig();
       if (!active || !cardView) return;
       reconcileStaleOverlayFlags();
@@ -1408,6 +1444,12 @@ function registerObserversAndHooks() {
       reconcileStaleOverlayFlags();
       applyCardPageVisibility("drag-end", true);
     });
+    tryHook("SBRootFolderView", "scrollViewDidEndScrollingAnimation:", (self, orig) => {
+      orig();
+      if (!active || !cardView) return;
+      reconcileStaleOverlayFlags();
+      applyCardPageVisibility("scroll-anim-end", true);
+    });
     tryHook("SBRootFolderView", "setCurrentPageIndex:animated:", (self, orig) => {
       orig();
       if (!active || !cardView) return;
@@ -1416,7 +1458,7 @@ function registerObserversAndHooks() {
       });
     });
 
-    // Today View overlay hooks (iOS 15-27 variants)
+    // Discrete Today View overlay hooks (no per-frame progress hooks)
     tryHook("SBTodayViewController", "viewWillAppear:", (self, orig) => {
       orig();
       overlayFlags.today = true;
@@ -1437,21 +1479,8 @@ function registerObserversAndHooks() {
       overlayFlags.today = false;
       if (active) after(0.15, () => { if (active) applyCardPageVisibility("SBIconController.dismissTodayViewOverlay", true); });
     });
-    tryHook("SBIconController", "overlayController:didChangePresentationProgress:newPresentationProgress:fromLeading:", (self, orig, ctrl, oldP, newP, fromLeading) => {
-      orig();
-      if (!active || !cardView) return;
-      const p = Number(newP);
-      if (!Number.isFinite(p)) return;
-      if (fromLeading) overlayFlags.today = p > 0.02;
-      else overlayFlags.library = p > 0.02;
-      const now = Date.now();
-      if (p <= 0.02 || p >= 0.98 || now - lastScrollHookMs >= 50) {
-        lastScrollHookMs = now;
-        applyCardPageVisibility(fromLeading ? "overlay-today-progress" : "overlay-library-progress", false);
-      }
-    });
 
-    // App Library hooks
+    // Discrete App Library hooks
     tryHook("SBHLibraryViewController", "viewWillAppear:", (self, orig) => {
       orig();
       overlayFlags.library = true;
@@ -1463,7 +1492,7 @@ function registerObserversAndHooks() {
       if (active) applyCardPageVisibility("SBHLibraryViewController.viewDidDisappear", true);
     });
 
-    // Spotlight / Search hooks (cover multiple iOS SpringBoard / SpotlightUI classes)
+    // Discrete Spotlight / Search hooks
     for (const spotCls of [
       "SBSpotlightMultiplexingViewController",
       "SPUIRemoteSearchViewController",
@@ -1483,7 +1512,7 @@ function registerObserversAndHooks() {
     }
 
     if (hooked.length) {
-      log("Installed hooks (" + hooked.length + "): " + hooked.join(", "));
+      log("Installed low-frequency hooks (" + hooked.length + "): " + hooked.join(", "));
     }
   }
 
@@ -1922,40 +1951,8 @@ function computeRootCardRect(rootView) {
   return [x, y, cardW, cardH];
 }
 
-function findBlockingDockSibling(rfv, sv, rootCardRect) {
-  if (!rfv || !sv || !isValidRect(rootCardRect)) return null;
-  return safe("checkDockSibling", () => {
-    const subs = safeCall(rfv, "subviews");
-    if (!Array.isArray(subs)) return null;
-    let seenSV = false;
-    const cardTop = rootCardRect[1];
-    const cardBottom = rootCardRect[1] + rootCardRect[3];
-    for (const s of subs) {
-      if (!s) continue;
-      if (canCall(s, "isEqual:") ? safeCall(s, "isEqual:", sv) : (s === sv)) {
-        seenSV = true;
-        continue;
-      }
-      if (!seenSV) continue;
-      const clsName = classNameOf(s);
-      if (!/DockView/i.test(clsName)) continue;
-      if (safeCall(s, "isHidden")) continue;
-      const a = safeCall(s, "alpha");
-      if (typeof a === "number" && a <= 0.05) continue;
-      const f = safeCall(s, "frame");
-      if (!isValidRect(f) || f[2] < 100 || f[3] < 30) continue;
-      const overlap = (f[1] < cardBottom) && ((f[1] + f[3]) > cardTop);
-      if (overlap) {
-        return clsName + " frame=" + JSON.stringify(f);
-      }
-    }
-    return null;
-  }, null);
-}
-
-// Resolve whether SBIconScrollView covers the dock region (for native scroll-following & full hitTest);
-// if not (or if a visible SBDockView sits above SBIconScrollView and overlaps the card), fall back safely
-// to SBRootFolderView + scroll/overlay visibility hooks.
+// Always attach directly to SBRootFolderView (proven reliable hit-testing for transport buttons),
+// while holding a read-only reference to SBIconScrollView for Page 1 scroll-offset checks.
 function resolveAttachmentTarget(rootFound) {
   const rfv = rootFound.view;
   const rootCardRect = computeRootCardRect(rfv);
@@ -1968,79 +1965,21 @@ function resolveAttachmentTarget(rootFound) {
       sv = candidate;
     }
   }
-  if (!sv && safeClass("SBIconScrollView")) {
-    const subs = safeCall(rfv, "subviews");
-    if (Array.isArray(subs)) {
-      for (const s of subs) {
-        if (s && isKindOf(s, "SBIconScrollView")) { sv = s; break; }
-      }
-    }
-  }
-
-  if (sv) {
-    const svFrame = safeCall(sv, "frame");
-    const svBounds = safeCall(sv, "bounds");
-    if (isValidRect(svFrame) && isValidRect(svBounds) && svFrame[2] >= 200 && svFrame[3] >= 200) {
-      const yInScroll = rootCardRect[1] - svFrame[1];
-      const cardBottomInScroll = yInScroll + rootCardRect[3];
-      const coversDock = yInScroll >= 0 && cardBottomInScroll <= svFrame[3] + 2;
-      const p1x = computePage1X(rfv, sv);
-      const blockingDock = coversDock ? findBlockingDockSibling(rfv, sv, rootCardRect) : null;
-
-      if (coversDock && !blockingDock) {
-        return {
-          rootView: rfv,
-          scrollView: sv,
-          parent: sv,
-          mode: "scroll-follow",
-          page1X: p1x,
-          scrollOriginY: svFrame[1],
-          cardFrame: [p1x + rootCardRect[0], yInScroll, rootCardRect[2], rootCardRect[3]],
-          detail: "scrollFrame=" + JSON.stringify(svFrame) + " page1X=" + p1x
-        };
-      }
-      log("INFO: falling back to " + rootFound.actualClass + " (" +
-        (blockingDock ? ("dock sibling above scrollView: " + blockingDock)
-          : ("scrollView height does not cover dock: scrollFrame=" + JSON.stringify(svFrame) + ", rootCard=" + JSON.stringify(rootCardRect))) +
-        ")");
-      return {
-        rootView: rfv,
-        scrollView: sv,
-        parent: rfv,
-        mode: "root-fallback",
-        page1X: p1x,
-        scrollOriginY: svFrame[1],
-        cardFrame: rootCardRect,
-        detail: "scrollFrame=" + JSON.stringify(svFrame) + " page1X=" + p1x + (blockingDock ? (" blockedBy=" + blockingDock) : "")
-      };
-    }
-  }
+  const p1x = sv ? computePage1X(rfv, sv) : 0;
 
   return {
     rootView: rfv,
-    scrollView: null,
+    scrollView: sv,
     parent: rfv,
-    mode: "root-fallback",
-    page1X: 0,
-    scrollOriginY: 0,
+    page1X: p1x,
     cardFrame: rootCardRect,
-    detail: "no-scrollView"
+    detail: sv ? ("scrollView=" + classNameOf(sv) + " page1X=" + p1x) : "no-scrollView"
   };
 }
 
 function computeCurrentCardFrame() {
   if (!rootFolderView) return null;
-  const rootRect = computeRootCardRect(rootFolderView);
-  if (!rootRect) return null;
-  if (attachMode === "scroll-follow" && homeScrollView) {
-    const svFrame = safeCall(homeScrollView, "frame");
-    const sy = isValidRect(svFrame) ? svFrame[1] : scrollFrameOriginY;
-    const p1x = computePage1X(rootFolderView, homeScrollView);
-    page1X = p1x;
-    scrollFrameOriginY = sy;
-    return [p1x + rootRect[0], rootRect[1] - sy, rootRect[2], rootRect[3]];
-  }
-  return rootRect;
+  return computeRootCardRect(rootFolderView);
 }
 
 function layoutCardSubviews(w, h) {
@@ -2202,8 +2141,7 @@ function buildCard(frame) {
   safeCall(card, "setTag:", TAG);
   safeCall(card, "setClipsToBounds:", false); // allow soft outer drop shadow
   safeCall(card, "setUserInteractionEnabled:", true);
-  // In scroll-follow mode we compute exact page1X coordinates; avoid autoresizing stretching across scroll bounds
-  safeCall(card, "setAutoresizingMask:", attachMode === "scroll-follow" ? 0 : (2 | 8));
+  safeCall(card, "setAutoresizingMask:", 2 | 8); // FlexibleWidth | FlexibleTopMargin
 
   const UIColor = safeClass("UIColor");
   const clearColor = UIColor ? safeCall(UIColor, "clearColor") : null;
@@ -2525,7 +2463,6 @@ function detach(reason) {
     rootFolderView = null;
     homeScrollView = null;
     parentView = null;
-    attachMode = "none";
     cardView = null;
     glassBody = null;
     ambientArtView = null;
@@ -2551,7 +2488,10 @@ function detach(reason) {
     lastRenderedArtworkKey = "";
     lastRenderedPlaying = null;
     lastVisibilityLogKey = "";
-    cardAllowedVisible = true;
+    isCardVisible = true;
+    pausedSinceMs = 0;
+    autoHidden = false;
+    autoHideTimerToken++;
     overlayFlags.today = false;
     overlayFlags.library = false;
     overlayFlags.spotlight = false;
@@ -2577,9 +2517,7 @@ function attach(reason) {
 
     rootFolderView = resolved.rootView;
     homeScrollView = resolved.scrollView;
-    attachMode = resolved.mode;
     page1X = resolved.page1X;
-    scrollFrameOriginY = resolved.scrollOriginY;
 
     const parent = resolved.parent;
     const frame = resolved.cardFrame;
@@ -2604,10 +2542,10 @@ function attach(reason) {
     if (ok) {
       parentView = parent;
       cardView = card;
+      isCardVisible = true; // matches freshly built card (alpha=1, userInteractionEnabled=true)
       lastParentBounds = safeCall(rootFolderView, "bounds");
       const parentFrame = safeCall(parent, "frame");
       log("View add SUCCESS (" + reason + "): parent=" + actualParentClass +
-        " [mode=" + attachMode + ", root=" + found.actualClass + "]" +
         " parentFrame=" + JSON.stringify(parentFrame) +
         " cardFrame=" + JSON.stringify(frame) +
         " (" + resolved.detail + ")");
@@ -2663,11 +2601,13 @@ function updateLayoutAndStyle(force) {
 
     if (safeCall(cardView, "isHidden")) safeCall(cardView, "setHidden:", false);
 
-    const subs = safeCall(parentView, "subviews");
-    if (Array.isArray(subs) && subs.length > 0) {
-      const lastSub = subs[subs.length - 1];
-      if (!lastSub || safeCall(lastSub, "tag") !== TAG) {
-        safeCall(parentView, "bringSubviewToFront:", cardView);
+    if (isCardVisible) {
+      const subs = safeCall(parentView, "subviews");
+      if (Array.isArray(subs) && subs.length > 0) {
+        const lastSub = subs[subs.length - 1];
+        if (!lastSub || safeCall(lastSub, "tag") !== TAG) {
+          safeCall(parentView, "bringSubviewToFront:", cardView);
+        }
       }
     }
   });
@@ -2701,7 +2641,15 @@ every(6, () => {
   }
 
   reconcileStaleOverlayFlags();
-  applyCardPageVisibility("heartbeat", false);
+  // Catch auto-hide elapsed while device slept or screen was off
+  if (!mediaState.isPlaying && !autoHidden && pausedSinceMs > 0) {
+    const mins = prefNumber("autoHideMinutes", 0, 30, UI.defaultAutoHideMinutes);
+    if (mins > 0 && (Date.now() - pausedSinceMs) >= mins * 60000) {
+      autoHidden = true;
+      log("Auto-hide triggered (heartbeat) after " + mins + " min paused/idle");
+    }
+  }
+  applyCardPageVisibility("heartbeat", true);
 
   const visible = isHomeScreenVisible();
   if (!visible) {
@@ -2720,8 +2668,9 @@ every(6, () => {
 });
 
 onPrefs(() => {
-  log("Prefs changed: updating card layout/style");
+  log("Prefs changed: updating card layout/style/auto-hide");
   updateLayoutAndStyle(true);
+  updateAutoHideState("prefs", true);
 });
 
 onSwitch(on => {
@@ -2729,6 +2678,9 @@ onSwitch(on => {
   if (active) {
     log("Switched ON");
     lastLoggedSignature = "";
+    pausedSinceMs = 0;
+    autoHidden = false;
+    autoHideTimerToken++;
     if (!cardView) attach("switch-on");
     else {
       registerObserversAndHooks();

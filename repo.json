@@ -5,12 +5,12 @@
     {
       "id": "com.kzlooo.homenowplaying",
       "name": "HomeNowPlaying",
-      "version": "0.4.0",
+      "version": "0.4.1",
       "author": "kzlOOO",
-      "description": "Liquid Glass Now Playing card pinned to Home Screen Page 1 only (hides on Today View, Page 2+, App Library, and Spotlight).",
+      "description": "Liquid Glass Now Playing card on Home Screen Page 1 with responsive controls, lag-free visibility switching, and auto-hide when paused.",
       "section": "Home Screen",
-      "file": "packages/com.kzlooo.homenowplaying-0.4.0.json",
-      "sha256": "d8f265a35d7e0ab78be36c7fff84cb1efad126d70f2e77ffea1b4d3fde6d1ac9"
+      "file": "packages/com.kzlooo.homenowplaying-0.4.1.json",
+      "sha256": "1126f407ffd5e093ddd3574364e52285a1e269dfa6e50c48e8e4c48427dd0dba"
     }
   ]
 }

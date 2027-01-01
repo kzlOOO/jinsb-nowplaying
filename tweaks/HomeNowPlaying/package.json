@@ -1,10 +1,10 @@
 {
   "id": "com.kzlooo.homenowplaying",
   "name": "HomeNowPlaying",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "author": "kzlOOO",
   "section": "Home Screen",
-  "description": "Liquid Glass Now Playing card pinned to Home Screen Page 1 only (hides on Today View, Page 2+, App Library, and Spotlight).",
+  "description": "Liquid Glass Now Playing card on Home Screen Page 1 with responsive controls, lag-free visibility switching, and auto-hide when paused.",
   "prefs": [
     {
       "key": "cardHeight",
@@ -43,6 +43,15 @@
       "step": 1
     },
     {
+      "key": "autoHideMinutes",
+      "title": "Auto-hide when paused (min, 0 = off)",
+      "kind": "slider",
+      "default": 3,
+      "min": 0,
+      "max": 30,
+      "step": 1
+    },
+    {
       "key": "blurStyle",
       "title": "Blur style",
       "kind": "choice",
@@ -56,7 +65,7 @@
     },
     {
       "key": "note1",
-      "title": "v0.4.0: Shows only on Home Screen Page 1 (follows scroll & hides on Today View, Page 2+, App Library, and Spotlight).",
+      "title": "v0.4.1: Restored SBRootFolderView tap reliability, removed per-frame scroll hooks for zero lag, and added configurable auto-hide when paused.",
       "kind": "note"
     }
   ]
