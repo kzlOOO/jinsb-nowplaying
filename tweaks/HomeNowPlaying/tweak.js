@@ -1,4 +1,4 @@
-// HomeNowPlaying (v1.0.1) for jinsb
+// HomeNowPlaying (v1.0.2) for jinsb
 // Target: iPhone 17 Pro / iOS 27.2.1 (SpringBoard Home Screen Page 1 dock area)
 // Native iOS 27 Liquid Glass Now Playing card:
 //   - Attached directly to SBRootFolderView for guaranteed button & scrub bar hit-testing
@@ -12,7 +12,7 @@
 //   - Production logging (1-line startup summary + errors only by default; optional Debug Logging switch)
 // Compatible with both resident mode (resident.js) and bridge mode (Script.m).
 
-const VERSION = "1.0.1";
+const VERSION = "1.0.2";
 const TAG = 0x484E50;          // "HNP" (4738640)
 const BTN_PREV_TAG = 0x484E51;
 const BTN_TOGGLE_TAG = 0x484E52;
@@ -271,6 +271,7 @@ let lastPageHiddenReason = "home-page1";
 let lastPageHookMs = 0;
 let isHomeDragging = false;
 let homeDragToken = 0;
+let folderCloseSeq = 0;
 let predictiveLockUntilMs = 0;
 let dismissingSpotlightUntilMs = 0;
 let dismissingLibraryUntilMs = 0;
@@ -952,14 +953,54 @@ function applyCardPageVisibility(trigger, animated) {
   });
 }
 
-// Target identity helper (strictly matches Home Screen page scrollView only; never interferes with scrub bar/folders)
-function isTargetHomeScrollView(sv) {
+// Target identity helper (strictly matches root SBRootFolderView's own SBIconScrollView only;
+// prevents horizontal swipes inside multi-page app folders or scrub bar from affecting Home page state)
+function isSameObj(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (typeof a.p === "bigint" && typeof b.p === "bigint") return a.p === b.p;
+  if (canCall(a, "isEqual:")) return !!safeCall(a, "isEqual:", b);
+  return false;
+}
+
+function isTargetHomeScrollView(sv, delegateSelf) {
   if (!sv || !homeScrollView || isScrubbing) return false;
   return safe("isTargetHomeSV", () => {
-    if (sv === homeScrollView) return true;
-    if (canCall(sv, "isEqual:")) return !!safeCall(sv, "isEqual:", homeScrollView);
-    return false;
+    if (delegateSelf && rootFolderView && !isSameObj(delegateSelf, rootFolderView)) {
+      return false;
+    }
+    const rootSV = (rootFolderView && canCall(rootFolderView, "scrollView"))
+      ? (safeCall(rootFolderView, "scrollView") || homeScrollView)
+      : homeScrollView;
+    if (!isSameObj(sv, rootSV)) return false;
+    if (safeClass("SBIconScrollView") && !isKindOf(sv, "SBIconScrollView")) return false;
+    return true;
   }, false);
+}
+
+function cancelFolderCloseRecheck() {
+  folderCloseSeq++;
+}
+
+function scheduleFolderCloseRecheck(trigger) {
+  if (!active || !cardView) return;
+  const seq = ++folderCloseSeq;
+  applyCardPageVisibility(trigger, true);
+
+  // One-shot delayed re-checks (0.20s & 0.45s max, zero loops) catch the exact moment
+  // SBHIconManager.hasOpenFolder flips to false after the folder close animation completes.
+  for (const delaySec of [0.20, 0.45]) {
+    after(delaySec, () => {
+      if (!active || !cardView || seq !== folderCloseSeq) return;
+      reconcileStaleOverlayFlags();
+      applyCardPageVisibility(trigger + "+recheck(" + delaySec + "s)", true);
+      const im = getIconManager();
+      const stillOpen = !!(im && canCall(im, "hasOpenFolder") && safeCall(im, "hasOpenFolder"));
+      if (!stillOpen && seq === folderCloseSeq) {
+        folderCloseSeq++;
+      }
+    });
+  }
 }
 
 // Single-source Home Screen scroll transition handlers (SBRootFolderView delegate ONLY; ZERO per-frame hooks)
@@ -988,6 +1029,7 @@ function predictWillLandOnPage1(sv, velocity) {
 
 function onHomeDragBegan(trigger) {
   if (!active || !cardView || isScrubbing) return;
+  cancelFolderCloseRecheck();
   const token = ++homeDragToken;
   predictiveLockUntilMs = 0;
   isHomeDragging = true;
@@ -2038,6 +2080,7 @@ function registerObserversAndHooks() {
     });
     tryHook("SBRootFolderController", "viewDidDisappear:", (self, orig) => {
       orig();
+      cancelFolderCloseRecheck();
       homeScreenActive = false;
       stopProgressTimer();
       syncEqualizerState(false);
@@ -2047,22 +2090,23 @@ function registerObserversAndHooks() {
     // 1. Single-source scroll delegate hooks on SBRootFolderView ONLY (4 hooks; ZERO per-frame hooks!)
     tryHook("SBRootFolderView", "scrollViewWillBeginDragging:", (self, orig, sv) => {
       orig();
-      if (isTargetHomeScrollView(sv)) onHomeDragBegan("SBRootFolderView.scrollViewWillBeginDragging:");
+      if (isTargetHomeScrollView(sv, self)) onHomeDragBegan("SBRootFolderView.scrollViewWillBeginDragging:");
     });
     tryHook("SBRootFolderView", "scrollViewWillEndDragging:withVelocity:targetContentOffset:", (self, orig, sv, velocity) => {
       orig();
-      if (isTargetHomeScrollView(sv)) onHomeWillEndDragging("SBRootFolderView.scrollViewWillEndDragging:", sv, velocity);
+      if (isTargetHomeScrollView(sv, self)) onHomeWillEndDragging("SBRootFolderView.scrollViewWillEndDragging:", sv, velocity);
     });
     tryHook("SBRootFolderView", "scrollViewDidEndDecelerating:", (self, orig, sv) => {
       orig();
-      if (isTargetHomeScrollView(sv)) onHomeScrollSettled("SBRootFolderView.scrollViewDidEndDecelerating:");
+      if (isTargetHomeScrollView(sv, self)) onHomeScrollSettled("SBRootFolderView.scrollViewDidEndDecelerating:");
     });
     tryHook("SBRootFolderView", "scrollViewDidEndScrollingAnimation:", (self, orig, sv) => {
       orig();
-      if (isTargetHomeScrollView(sv)) onHomeScrollSettled("SBRootFolderView.scrollViewDidEndScrollingAnimation:");
+      if (isTargetHomeScrollView(sv, self)) onHomeScrollSettled("SBRootFolderView.scrollViewDidEndScrollingAnimation:");
     });
 
-    // 2. Folder open / close via SBHIconManager ONLY (evaluates live SBHIconManager.hasOpenFolder; zero hookFlag bounce!)
+    // 2. Folder open / close via SBHIconManager + SBRootFolderController + app-folder-only SBFloatyFolderController
+    // (NEVER hook parent SBFolderController, which would also catch SBRootFolderController!)
     for (const sel of [
       "openFolderIcon:location:animated:withCompletion:",
       "pushExpandedIcon:location:context:animated:completionHandler:"
@@ -2070,6 +2114,7 @@ function registerObserversAndHooks() {
       tryHook("SBHIconManager", sel, (self, orig) => {
         orig();
         if (!active) return;
+        cancelFolderCloseRecheck();
         predictiveLockUntilMs = 0;
         applyCardPageVisibility("SBHIconManager." + sel, true);
       });
@@ -2081,14 +2126,33 @@ function registerObserversAndHooks() {
       tryHook("SBHIconManager", sel, (self, orig) => {
         orig();
         if (!active) return;
-        applyCardPageVisibility("SBHIconManager." + sel, true);
+        scheduleFolderCloseRecheck("SBHIconManager." + sel);
       });
     }
+    tryHook("SBRootFolderController", "popNestedViewControllerAnimated:withCompletion:", (self, orig) => {
+      orig();
+      if (!active) return;
+      scheduleFolderCloseRecheck("SBRootFolderController.popNestedViewControllerAnimated:withCompletion:");
+    });
+    tryHook("SBFloatyFolderController", "viewDidDisappear:", (self, orig) => {
+      orig();
+      if (!active) return;
+      reconcileStaleOverlayFlags();
+      const im = getIconManager();
+      const stillOpen = !!(im && canCall(im, "hasOpenFolder") && safeCall(im, "hasOpenFolder"));
+      if (!stillOpen) {
+        cancelFolderCloseRecheck();
+        applyCardPageVisibility("SBFloatyFolderController.viewDidDisappear:", true);
+      } else {
+        scheduleFolderCloseRecheck("SBFloatyFolderController.viewDidDisappear:");
+      }
+    });
 
     // 3. Today View overlay toggle via SBIconController (evaluates live native properties)
     tryHook("SBIconController", "presentTodayViewOverlayAnimated:", (self, orig) => {
       orig();
       if (!active) return;
+      cancelFolderCloseRecheck();
       predictiveLockUntilMs = 0;
       applyCardPageVisibility("SBIconController.presentTodayViewOverlay", true);
     });
@@ -2102,6 +2166,7 @@ function registerObserversAndHooks() {
     tryHook("SBHLibraryViewController", "viewWillAppear:", (self, orig) => {
       orig();
       if (!active) return;
+      cancelFolderCloseRecheck();
       predictiveLockUntilMs = 0;
       dismissingLibraryUntilMs = 0;
       applyCardPageVisibility("SBHLibraryViewController.viewWillAppear:", true);
@@ -2122,6 +2187,7 @@ function registerObserversAndHooks() {
     ]) {
       tryHook(spotCls, "viewWillAppear:", (self, orig) => {
         orig();
+        cancelFolderCloseRecheck();
         spotlightOverlayActive = true;
         dismissingSpotlightUntilMs = 0;
         predictiveLockUntilMs = 0;
@@ -4227,6 +4293,7 @@ function detach(reason) {
     lastPageHookMs = 0;
     isHomeDragging = false;
     homeDragToken++;
+    folderCloseSeq++;
     predictiveLockUntilMs = 0;
     dismissingSpotlightUntilMs = 0;
     dismissingLibraryUntilMs = 0;
