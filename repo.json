@@ -5,12 +5,12 @@
     {
       "id": "com.kzlooo.homenowplaying",
       "name": "HomeNowPlaying",
-      "version": "0.4.1",
+      "version": "0.4.2",
       "author": "kzlOOO",
-      "description": "Liquid Glass Now Playing card on Home Screen Page 1 with responsive controls, lag-free visibility switching, and auto-hide when paused.",
+      "description": "Liquid Glass Now Playing card on Home Screen Page 1 with multi-API track controls, real-time/organic keyframe 6-bar equalizer, and auto-hide.",
       "section": "Home Screen",
-      "file": "packages/com.kzlooo.homenowplaying-0.4.1.json",
-      "sha256": "1126f407ffd5e093ddd3574364e52285a1e269dfa6e50c48e8e4c48427dd0dba"
+      "file": "packages/com.kzlooo.homenowplaying-0.4.2.json",
+      "sha256": "abbfc0f7f46900ffb75296e83ab0d7269f0b124cc062ad1dca3c5671c784168e"
     }
   ]
 }

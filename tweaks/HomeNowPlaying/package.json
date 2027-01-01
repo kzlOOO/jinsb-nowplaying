@@ -1,10 +1,10 @@
 {
   "id": "com.kzlooo.homenowplaying",
   "name": "HomeNowPlaying",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "author": "kzlOOO",
   "section": "Home Screen",
-  "description": "Liquid Glass Now Playing card on Home Screen Page 1 with responsive controls, lag-free visibility switching, and auto-hide when paused.",
+  "description": "Liquid Glass Now Playing card on Home Screen Page 1 with multi-API track controls, real-time/organic keyframe 6-bar equalizer, and auto-hide.",
   "prefs": [
     {
       "key": "cardHeight",
@@ -65,7 +65,7 @@
     },
     {
       "key": "note1",
-      "title": "v0.4.1: Restored SBRootFolderView tap reliability, removed per-frame scroll hooks for zero lag, and added configurable auto-hide when paused.",
+      "title": "v0.4.2: Multi-API prev/next track control fixes and real-time MediaControls / organic keyframe 6-bar equalizer.",
       "kind": "note"
     }
   ]

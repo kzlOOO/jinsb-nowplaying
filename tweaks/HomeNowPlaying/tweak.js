@@ -1,15 +1,14 @@
-// HomeNowPlaying (v0.4.1) for jinsb
+// HomeNowPlaying (v0.4.2) for jinsb
 // Target: iPhone 17 Pro / iOS 27.2.1 (SpringBoard Home Screen Page 1 dock area)
 // Liquid Glass / Apple Music inspired Now Playing card:
 //   - Attached directly to SBRootFolderView for guaranteed button hit-testing
-//   - Zero per-frame scroll hooks (lag-free 120Hz swipes) + flicker-free cached visibility transitions
-//   - Visible only on Home Screen Page 1 (auto-hides on Today View, Page 2+, App Library, Spotlight, open folders)
-//   - Configurable Auto-Hide when paused / idle (autoHideMinutes, default 3 min, 0 = off)
-//   - Ultra-thin dark glass blur + ambient artwork color bleed + directional specular rim + soft shadow
-//   - Delicate 6-bar GPU CoreAnimation equalizer + vibrancy progress bar + CASpringAnimation buttons
+//   - Multi-API track skipping (MediaRemote C API + SBMediaController fallbacks + detailed logs)
+//   - 2-stage 6-bar equalizer: Stage 1 real-time MediaControls (MRUWaveformController) audio hookup,
+//     Stage 2 organic multi-keyframe CAKeyframeAnimation with per-band profiles & track-seeded rhythm
+//   - Zero per-frame scroll hooks + flicker-free cached visibility + configurable Auto-Hide
 // Compatible with both resident mode (resident.js) and bridge mode (Script.m).
 
-const VERSION = "0.4.1";
+const VERSION = "0.4.2";
 const TAG = 0x484E50;          // "HNP" (4738640)
 const BTN_PREV_TAG = 0x484E51;
 const BTN_TOGGLE_TAG = 0x484E52;
@@ -74,22 +73,78 @@ const UI = {
   artistHeight: 19,
   titleArtistGap: 2.5,         // tight Apple typography spacing (2..3pt)
 
-  // Delicate 6-bar CoreAnimation equalizer (top-right, total width ~24pt)
+  // Delicate 6-bar equalizer (top-right, total width ~24pt)
+  // Stage 1: live audio via MediaControls (MRUWaveformController) when available
+  // Stage 2: organic multi-keyframe CAKeyframeAnimation (6 band-tuned irregular curves)
   eqBarCount: 6,
   eqBarWidth: 2.3,
   eqBarGap: 2.0,
   eqHeight: 18,
   eqDotHeight: 2.6,            // subtle dot height when paused
-  eqAlphaPlaying: 0.70,        // refined translucent presence (0.65..0.75)
+  eqAlphaPlaying: 0.72,        // refined translucent presence (0.65..0.75)
   eqAlphaPaused: 0.24,
   eqPauseAnimDuration: 0.22,
   eqBarsSpec: [
-    { minH: 2.8, maxH: 10.5, restH: 5.5,  duration: 0.46, phase: 0.05 },
-    { minH: 3.2, maxH: 15.0, restH: 10.5, duration: 0.58, phase: 0.27 },
-    { minH: 3.6, maxH: 18.0, restH: 14.5, duration: 0.41, phase: 0.14 },
-    { minH: 3.2, maxH: 14.0, restH: 9.5,  duration: 0.63, phase: 0.42 },
-    { minH: 3.6, maxH: 16.5, restH: 13.0, duration: 0.49, phase: 0.21 },
-    { minH: 2.8, maxH: 10.0, restH: 6.5,  duration: 0.54, phase: 0.36 }
+    // Band 0 (sub-bass, left outer): warm pulses, lower amplitude
+    {
+      minH: 2.8, maxH: 11.5, restH: 5.5, baseDuration: 2.37,
+      curves: [
+        [0.18, 0.78, 0.30, 0.92, 0.24, 0.56, 0.85, 0.22, 0.48, 0.18],
+        [0.25, 0.62, 0.90, 0.28, 0.42, 0.80, 0.18, 0.68, 0.34, 0.25],
+        [0.15, 0.88, 0.45, 0.20, 0.76, 0.36, 0.95, 0.32, 0.52, 0.15]
+      ],
+      times: [0.0, 0.08, 0.21, 0.31, 0.46, 0.57, 0.68, 0.80, 0.91, 1.0]
+    },
+    // Band 1 (low-mid): syncopated groove
+    {
+      minH: 3.2, maxH: 15.5, restH: 10.5, baseDuration: 2.71,
+      curves: [
+        [0.32, 0.88, 0.42, 0.98, 0.26, 0.74, 0.38, 0.86, 0.52, 0.20, 0.64, 0.32],
+        [0.22, 0.70, 0.95, 0.35, 0.82, 0.48, 0.24, 0.92, 0.40, 0.76, 0.30, 0.22],
+        [0.40, 0.24, 0.94, 0.50, 0.78, 0.22, 0.88, 0.62, 0.30, 0.96, 0.45, 0.40]
+      ],
+      times: [0.0, 0.07, 0.17, 0.26, 0.38, 0.47, 0.56, 0.65, 0.75, 0.84, 0.92, 1.0]
+    },
+    // Band 2 (mid / vocal, center-left): widest dynamic range
+    {
+      minH: 3.6, maxH: 18.0, restH: 14.5, baseDuration: 3.13,
+      curves: [
+        [0.35, 0.96, 0.48, 0.22, 0.86, 0.58, 1.00, 0.32, 0.74, 0.44, 0.90, 0.26, 0.62, 0.35],
+        [0.28, 0.78, 0.98, 0.40, 0.66, 0.20, 0.92, 0.52, 0.84, 0.30, 0.72, 0.95, 0.42, 0.28],
+        [0.46, 0.26, 0.92, 0.68, 0.34, 1.00, 0.44, 0.78, 0.24, 0.88, 0.54, 0.32, 0.80, 0.46]
+      ],
+      times: [0.0, 0.06, 0.14, 0.23, 0.31, 0.39, 0.47, 0.57, 0.65, 0.73, 0.80, 0.88, 0.94, 1.0]
+    },
+    // Band 3 (upper-mid / snare, center-right): crisp asymmetric transients
+    {
+      minH: 3.4, maxH: 17.5, restH: 11.5, baseDuration: 2.53,
+      curves: [
+        [0.24, 0.68, 0.96, 0.30, 0.84, 0.46, 0.20, 0.94, 0.38, 0.76, 0.54, 0.24],
+        [0.42, 0.92, 0.28, 0.74, 0.50, 0.98, 0.34, 0.62, 0.22, 0.88, 0.40, 0.42],
+        [0.20, 0.86, 0.54, 0.95, 0.26, 0.66, 0.88, 0.32, 0.78, 0.24, 0.90, 0.20]
+      ],
+      times: [0.0, 0.09, 0.16, 0.27, 0.36, 0.45, 0.56, 0.64, 0.74, 0.83, 0.92, 1.0]
+    },
+    // Band 4 (presence): lively melodic shimmer
+    {
+      minH: 3.2, maxH: 15.0, restH: 12.5, baseDuration: 2.89,
+      curves: [
+        [0.28, 0.82, 0.36, 0.64, 0.94, 0.42, 0.22, 0.88, 0.56, 0.30, 0.78, 0.28],
+        [0.36, 0.22, 0.90, 0.48, 0.76, 0.30, 0.96, 0.54, 0.26, 0.84, 0.44, 0.36],
+        [0.22, 0.72, 0.44, 0.96, 0.34, 0.82, 0.24, 0.68, 0.92, 0.40, 0.58, 0.22]
+      ],
+      times: [0.0, 0.08, 0.19, 0.29, 0.37, 0.48, 0.58, 0.67, 0.77, 0.85, 0.93, 1.0]
+    },
+    // Band 5 (treble / hi-hat, right outer): quick delicate ticks
+    {
+      minH: 2.6, maxH: 11.0, restH: 6.5, baseDuration: 2.11,
+      curves: [
+        [0.16, 0.84, 0.22, 0.62, 0.92, 0.18, 0.74, 0.28, 0.88, 0.20, 0.54, 0.16],
+        [0.28, 0.70, 0.18, 0.94, 0.32, 0.60, 0.20, 0.86, 0.40, 0.78, 0.24, 0.28],
+        [0.20, 0.92, 0.34, 0.16, 0.80, 0.46, 0.22, 0.90, 0.26, 0.68, 0.36, 0.20]
+      ],
+      times: [0.0, 0.06, 0.15, 0.24, 0.32, 0.43, 0.52, 0.63, 0.72, 0.82, 0.91, 1.0]
+    }
   ],
 
   // Middle row: vibrancy capsule progress bar + restrained monospaced time labels
@@ -165,6 +220,14 @@ let artistLabel = null;
 let eqContainer = null;
 let eqBars = [];
 let eqAnimating = false;
+let eqTrackSeed = 0;
+let eqAppliedTrackKey = "";
+let eqMode = "keyframe";     // "live-audio" | "keyframe" | "basic" | "static"
+let mruWaveformCtrl = null;  // Stage 1: native MediaControls.framework MRUWaveformController
+let mruWaveformProbed = false;
+let mruLiveActive = false;
+let mruLastLiveMs = 0;
+let mcControlsProbed = false;
 let elapsedLabel = null;
 let remainingLabel = null;
 let progressTrack = null;
@@ -1121,6 +1184,15 @@ function applyMediaInfo(info, apiName, mcHint) {
     }
 
     renderMediaState(artBytes > 0 ? artData : null);
+    // Refresh equalizer pattern subtly when track changes (new rhythm seed)
+    const nextTrackKey = hasTrack ? (title + "|" + artist) : "";
+    if (nextTrackKey && nextTrackKey !== eqAppliedTrackKey) {
+      eqAppliedTrackKey = nextTrackKey;
+      eqTrackSeed = hashString(nextTrackKey);
+      if (eqAnimating && !mruLiveActive) {
+        eqAnimating = false; // re-apply organic keyframe variation for the new track
+      }
+    }
     updateAutoHideState("media-update", true);
   });
 }
@@ -1246,55 +1318,118 @@ function springButtonRelease(btn) {
   });
 }
 
+function hashString(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0);
+}
+
+function probeMediaControlSelectorsOnce() {
+  if (mcControlsProbed) return;
+  mcControlsProbed = true;
+  safe("probeMediaControls", () => {
+    const mc = getMediaController();
+    const candidates = [
+      "togglePlayPauseForEventSource:",
+      "togglePlayPause",
+      "playForEventSource:",
+      "pauseForEventSource:",
+      "changeTrack:eventSource:",
+      "changeTrack:eventSource:isLongPress:",
+      "changeTrack:",
+      "_sendMediaCommand:options:",
+      "beginSeek:eventSource:",
+      "endSeek:eventSource:",
+      "skipTrack:eventSource:"
+    ];
+    const sbHits = mc ? candidates.filter(s => canCall(mc, s)) : [];
+    const mrObjC = [];
+    for (const cname of ["MRNowPlayingRequest", "MRDestination", "MRCommandInfo", "MRMediaRemoteCommandInfo"]) {
+      if (safeClass(cname)) mrObjC.push(cname);
+    }
+    log("Media control probes: SBMediaController[" + (sbHits.length ? sbHits.join(",") : "none") +
+      "] | MediaRemoteC[sendCmd=" + (mrHasSendCmd ? "yes" : "no") +
+      ",getInfo=" + (mrHasGetInfo ? "yes" : "no") + "]" +
+      (mrObjC.length ? (" | MediaRemoteObjC[" + mrObjC.join(",") + "]") : ""));
+  });
+}
+
 function sendPlaybackCommand(action) {
   safe("cmd:" + action, () => {
     if (!active) return;
 
+    log("Button tapped: [" + action + "]");
     if (action === "prev") springButtonRelease(prevButton);
     else if (action === "toggle") springButtonRelease(toggleButton);
     else if (action === "next") springButtonRelease(nextButton);
 
     const mc = getMediaController();
-    let handledBy = "";
+    const cmdCode = action === "prev" ? MR_CMD_PREV : action === "next" ? MR_CMD_NEXT : MR_CMD_TOGGLE;
+    const dir = action === "prev" ? -1 : 1;
+    const attempts = [];
+    let succeeded = false;
+    let winner = "";
 
-    if (mc) {
-      if (action === "toggle") {
-        if (canCall(mc, "togglePlayPauseForEventSource:")) {
-          safeCall(mc, "togglePlayPauseForEventSource:", 0);
-          handledBy = "SBMediaController(togglePlayPauseForEventSource:)";
-        } else if (canCall(mc, "togglePlayPause")) {
-          safeCall(mc, "togglePlayPause");
-          handledBy = "SBMediaController(togglePlayPause)";
-        }
-      } else if (action === "next") {
-        if (canCall(mc, "changeTrack:eventSource:")) {
-          safeCall(mc, "changeTrack:eventSource:", 1, 0);
-          handledBy = "SBMediaController(changeTrack:eventSource: +1)";
-        } else if (canCall(mc, "changeTrack:")) {
-          safeCall(mc, "changeTrack:", 1);
-          handledBy = "SBMediaController(changeTrack: +1)";
-        }
-      } else if (action === "prev") {
-        if (canCall(mc, "changeTrack:eventSource:")) {
-          safeCall(mc, "changeTrack:eventSource:", -1, 0);
-          handledBy = "SBMediaController(changeTrack:eventSource: -1)";
-        } else if (canCall(mc, "changeTrack:")) {
-          safeCall(mc, "changeTrack:", -1);
-          handledBy = "SBMediaController(changeTrack: -1)";
-        }
+    const tryMC = (sel, args) => {
+      if (succeeded || !mc) return;
+      const responds = canCall(mc, sel);
+      if (!responds) {
+        attempts.push("SB." + sel + "=no");
+        return;
       }
-    }
+      const res = safeCall(mc, sel, ...args);
+      attempts.push("SB." + sel + "(" + args.join(",") + ")->" + String(res));
+      // Treat boolean true or void (undefined) as success; explicit false/0 falls through!
+      if (res === true || res === 1 || res === undefined) {
+        succeeded = true;
+        winner = "SBMediaController." + sel + " -> " + String(res);
+      }
+    };
 
-    if (!handledBy && mrHasSendCmd && mrTools) {
-      const cmdCode = action === "prev" ? MR_CMD_PREV : action === "next" ? MR_CMD_NEXT : MR_CMD_TOGGLE;
-      const res = mrTools.C("MRMediaRemoteSendCommand", BigInt(cmdCode), 0n);
-      handledBy = "MediaRemote(MRMediaRemoteSendCommand:" + cmdCode + " -> " + Number(res & 0xffn) + ")";
-    }
+    const tryMRSendCommand = () => {
+      if (succeeded) return;
+      if (!mrHasSendCmd || !mrTools) {
+        attempts.push("MRSendCmd=unavailable");
+        return;
+      }
+      try {
+        const raw = mrTools.C("MRMediaRemoteSendCommand", BigInt(cmdCode), 0n);
+        const ok = Number(raw & 0xffn) !== 0;
+        attempts.push("MRSendCmd(" + cmdCode + ")->" + (ok ? "1" : "0"));
+        if (ok) {
+          succeeded = true;
+          winner = "MediaRemote.MRMediaRemoteSendCommand(" + cmdCode + ") -> 1";
+        }
+      } catch (e) {
+        attempts.push("MRSendCmd(" + cmdCode + ")=ERR:" + e);
+      }
+    };
 
-    if (handledBy) {
-      log("Control [" + action + "] executed via " + handledBy);
+    if (action === "toggle") {
+      // Proven working on iOS 27.2.1; fall back to MediaRemote if needed
+      tryMC("togglePlayPauseForEventSource:", [0]);
+      tryMC("togglePlayPause", []);
+      tryMC("_sendMediaCommand:options:", [cmdCode, null]);
+      tryMRSendCommand();
     } else {
-      log("WARN: Control [" + action + "] had no available API");
+      // For prev / next: try MediaRemote C API first (canonical skip API across iOS 16-27),
+      // then SBMediaController._sendMediaCommand:options:, then changeTrack variants with return check!
+      tryMRSendCommand();
+      tryMC("_sendMediaCommand:options:", [cmdCode, null]);
+      tryMC("changeTrack:eventSource:isLongPress:", [dir, 0, false]);
+      tryMC("changeTrack:eventSource:", [dir, 0]);
+      tryMC("changeTrack:eventSource:", [dir, 1]);
+      tryMC("changeTrack:eventSource:", [dir, 2]);
+      tryMC("changeTrack:", [dir]);
+    }
+
+    if (succeeded) {
+      log("Control [" + action + "] OK via " + winner + " | tried: " + attempts.join("; "));
+    } else {
+      log("WARN: Control [" + action + "] did not report success | tried: " + attempts.join("; "));
     }
 
     after(0.25, () => { if (active) refreshMedia("cmd-fast-" + action, true); });
@@ -1318,6 +1453,9 @@ function ensureActionTarget() {
           if (!active) return;
           reconcileStaleOverlayFlags();
           applyCardPageVisibility("scroll-notif", true);
+        }],
+        "waveformController:waveformDidUpdate:": ["v32@0:8@16@24", (self, orig, ctrl, data) => {
+          onNativeWaveformUpdate(data);
         }]
       });
       if (TargetCls && canCall(TargetCls, "alloc")) {
@@ -1825,9 +1963,114 @@ function updateSpecularRim(w, h, cornerRadius, choice) {
   }
 }
 
-// ---------------- 6-bar GPU CoreAnimation equalizer ----------------
+// ---------------- 2-Stage 6-bar Equalizer (Stage 1: MediaControls live audio, Stage 2: Organic CAKeyframeAnimation) ----------------
 function equalizerWidth() {
   return Math.ceil(UI.eqBarCount * UI.eqBarWidth + (UI.eqBarCount - 1) * UI.eqBarGap);
+}
+
+// Stage 1: Probe MediaControls.framework native waveform classes safely
+function initNativeWaveformOnce() {
+  if (mruWaveformProbed) return;
+  mruWaveformProbed = true;
+  safe("probeMediaControls", () => {
+    const names = ["MRUWaveformController", "MRUWaveformView", "MRUWaveformViewController", "MRUWaveformSettings", "MRUWaveformData"];
+    let found = names.filter(n => !!safeClass(n));
+
+    // If MediaControls is not loaded yet and resident dlopen is available, try loading it safely
+    if (!found.length && mrTools && typeof mrTools.C === "function" && typeof mrTools.mem === "function") {
+      try {
+        mrTools.C("dlopen", mrTools.mem("/System/Library/PrivateFrameworks/MediaControls.framework/MediaControls"), 2n);
+        found = names.filter(n => !!safeClass(n));
+      } catch (e) {}
+    }
+
+    if (!found.length) {
+      log("Waveform probe: MediaControls classes not loaded -> using organic CAKeyframeAnimation");
+      return;
+    }
+
+    const CtrlCls = safeClass("MRUWaveformController");
+    let ctrlSels = [];
+    if (CtrlCls) {
+      const inst = safeAllocInit("MRUWaveformController", "init");
+      if (inst) {
+        ctrlSels = [
+          "setDelegate:", "setPlaying:", "setVisible:", "setRouteSupportsWaveform:",
+          "waveform", "nowPlayingController", "setNowPlayingController:", "updateAnalyzer"
+        ].filter(s => canCall(inst, s));
+
+        const target = ensureActionTarget();
+        if (target && canCall(inst, "setDelegate:")) {
+          safeCall(inst, "setDelegate:", target);
+          mruWaveformCtrl = inst;
+        }
+      }
+    }
+
+    log("Waveform probe: found=[" + found.join(",") + "]" +
+      (ctrlSels.length ? (" MRUWaveformController[" + ctrlSels.join(",") + "]") : "") +
+      " liveDelegate=" + (mruWaveformCtrl ? "ready" : "none"));
+  });
+}
+
+function setNativeWaveformRunning(running) {
+  if (!mruWaveformCtrl) return;
+  safe("nativeWaveformToggle", () => {
+    if (canCall(mruWaveformCtrl, "setVisible:")) safeCall(mruWaveformCtrl, "setVisible:", !!running);
+    if (canCall(mruWaveformCtrl, "setPlaying:")) safeCall(mruWaveformCtrl, "setPlaying:", !!running);
+    if (!running) {
+      mruLiveActive = false;
+    }
+  });
+}
+
+function onNativeWaveformUpdate(data) {
+  if (!active || !mediaState.isPlaying || !eqBars.length || !isCardVisible) return;
+  safe("nativeWaveformUpdate", () => {
+    if (!data) return;
+    let amps = null;
+    if (canCall(data, "amplitudes")) {
+      amps = safeCall(data, "amplitudes");
+    } else if (canCall(data, "data")) {
+      amps = safeCall(data, "data");
+    }
+    if (!Array.isArray(amps) || !amps.length) return;
+
+    let maxAmp = 0;
+    const vals = [];
+    for (let i = 0; i < UI.eqBarCount; i++) {
+      const raw = amps[i < amps.length ? i : (amps.length - 1)];
+      const v = Math.min(1, Math.max(0, toSafeNumber(raw, 0)));
+      if (v > maxAmp) maxAmp = v;
+      vals.push(v);
+    }
+    if (maxAmp <= 0.015) return; // silence / uninitialized frame
+
+    mruLastLiveMs = Date.now();
+    if (!mruLiveActive) {
+      mruLiveActive = true;
+      eqMode = "live-audio";
+      // Stop synthetic CA animations so live audio amplitudes control bars directly
+      for (const bar of eqBars) {
+        if (!bar) continue;
+        const layer = safeCall(bar, "layer");
+        if (layer) safeCall(layer, "removeAnimationForKey:", EQ_ANIM_KEY);
+      }
+      if (eqContainer) safeCall(eqContainer, "setAlpha:", UI.eqAlphaPlaying);
+      log("Equalizer switched to LIVE audio mode (MRUWaveformController)");
+    }
+
+    const cy = UI.eqHeight / 2;
+    for (let i = 0; i < eqBars.length; i++) {
+      const bar = eqBars[i];
+      if (!bar) continue;
+      const spec = UI.eqBarsSpec[i] || UI.eqBarsSpec[0];
+      const h = spec.minH + vals[i] * (spec.maxH - spec.minH);
+      const cx = i * (UI.eqBarWidth + UI.eqBarGap) + UI.eqBarWidth / 2;
+      safeCall(bar, "setBounds:", [0, 0, UI.eqBarWidth, h]);
+      safeCall(bar, "setCenter:", [cx, cy]);
+    }
+  });
 }
 
 function setEqBarsResting(useStaticHeights, animate) {
@@ -1859,55 +2102,105 @@ function setEqBarsResting(useStaticHeights, animate) {
   });
 }
 
-function applyBarCoreAnimation(bar, spec) {
+// Stage 2: Organic multi-keyframe CAKeyframeAnimation with per-band profiles & track-seeded rhythm
+function applyBarOrganicAnimation(bar, spec, barIndex) {
   const layer = safeCall(bar, "layer");
-  if (!layer || !canCall(layer, "addAnimation:forKey:")) return false;
-  const CABasic = safeClass("CABasicAnimation");
-  if (!CABasic || !canCall(CABasic, "animationWithKeyPath:")) return false;
+  if (!layer || !canCall(layer, "addAnimation:forKey:")) return "";
 
-  const anim = safeCall(CABasic, "animationWithKeyPath:", "bounds.size.height");
-  if (!anim) return false;
+  const seed = eqTrackSeed || 1337;
+  // Deterministic tempo factor per track (0.84x .. 1.16x) so each song feels distinct
+  const tempoScale = 0.84 + ((seed % 33) / 100);
+  const curveIdx = ((seed >>> (barIndex * 2)) + barIndex) % spec.curves.length;
+  const normCurve = spec.curves[curveIdx];
+  const heights = normCurve.map(v => Number((spec.minH + v * (spec.maxH - spec.minH)).toFixed(2)));
+  const duration = Number((spec.baseDuration * tempoScale).toFixed(2));
+  const phase = Number((((((seed >>> 4) + barIndex * 197) % 100) / 100) * duration).toFixed(2));
 
-  safeCall(anim, "setFromValue:", makeNSNumber(spec.minH));
-  safeCall(anim, "setToValue:", makeNSNumber(spec.maxH));
-  safeCall(anim, "setDuration:", spec.duration);
-  safeCall(anim, "setAutoreverses:", true);
-  safeCall(anim, "setRepeatCount:", 1e20);
-  safeCall(anim, "setRemovedOnCompletion:", false);
-  safeCall(anim, "setTimeOffset:", spec.phase);
+  const CAKeyframe = safeClass("CAKeyframeAnimation");
+  if (CAKeyframe && canCall(CAKeyframe, "animationWithKeyPath:")) {
+    const anim = safeCall(CAKeyframe, "animationWithKeyPath:", "bounds.size.height");
+    if (anim) {
+      safeCall(anim, "setValues:", heights);
+      safeCall(anim, "setKeyTimes:", spec.times);
+      safeCall(anim, "setDuration:", duration);
+      safeCall(anim, "setRepeatCount:", 1e20);
+      safeCall(anim, "setRemovedOnCompletion:", false);
+      safeCall(anim, "setTimeOffset:", phase);
+      safeCall(anim, "setCalculationMode:", "cubic"); // kCAAnimationCubic smooth musical spline
 
-  const CAMTF = safeClass("CAMediaTimingFunction");
-  if (CAMTF) {
-    const ease = safeCall(CAMTF, "functionWithName:", "easeInEaseOut");
-    if (ease) safeCall(anim, "setTimingFunction:", ease);
+      const CAMTF = safeClass("CAMediaTimingFunction");
+      if (CAMTF) {
+        const ease = safeCall(CAMTF, "functionWithName:", "easeInEaseOut");
+        if (ease) safeCall(anim, "setTimingFunction:", ease);
+      }
+
+      safeCall(layer, "removeAnimationForKey:", EQ_ANIM_KEY);
+      safeCall(layer, "addAnimation:forKey:", anim, EQ_ANIM_KEY);
+      return "keyframe";
+    }
   }
 
-  safeCall(layer, "removeAnimationForKey:", EQ_ANIM_KEY);
-  safeCall(layer, "addAnimation:forKey:", anim, EQ_ANIM_KEY);
-  return true;
+  // Fallback to CABasicAnimation if CAKeyframeAnimation is unavailable
+  const CABasic = safeClass("CABasicAnimation");
+  if (CABasic && canCall(CABasic, "animationWithKeyPath:")) {
+    const anim = safeCall(CABasic, "animationWithKeyPath:", "bounds.size.height");
+    if (anim) {
+      safeCall(anim, "setFromValue:", makeNSNumber(spec.minH));
+      safeCall(anim, "setToValue:", makeNSNumber(spec.maxH));
+      safeCall(anim, "setDuration:", 0.48 + barIndex * 0.05);
+      safeCall(anim, "setAutoreverses:", true);
+      safeCall(anim, "setRepeatCount:", 1e20);
+      safeCall(anim, "setRemovedOnCompletion:", false);
+      safeCall(anim, "setTimeOffset:", phase * 0.25);
+      safeCall(layer, "removeAnimationForKey:", EQ_ANIM_KEY);
+      safeCall(layer, "addAnimation:forKey:", anim, EQ_ANIM_KEY);
+      return "basic";
+    }
+  }
+
+  return "";
 }
 
 function syncEqualizerState(shouldAnimate) {
   if (!eqContainer || !eqBars.length) return;
   const want = !!shouldAnimate;
+
+  // If live audio stopped sending frames for > 3s while playing, fall back cleanly to organic keyframes
+  if (want && mruLiveActive && (Date.now() - mruLastLiveMs) > 3000) {
+    mruLiveActive = false;
+    eqAnimating = false;
+  }
+
   if (want === eqAnimating) return;
 
   if (want) {
-    let animatedCount = 0;
-    safe("eqStart", () => {
-      setEqBarsResting(true, false);
-      for (let i = 0; i < eqBars.length; i++) {
-        const bar = eqBars[i];
-        const spec = UI.eqBarsSpec[i] || UI.eqBarsSpec[0];
-        if (bar && applyBarCoreAnimation(bar, spec)) animatedCount++;
+    initNativeWaveformOnce();
+    setNativeWaveformRunning(true);
+
+    if (!mruLiveActive) {
+      let modeHit = "";
+      let animatedCount = 0;
+      safe("eqStart", () => {
+        setEqBarsResting(true, false);
+        for (let i = 0; i < eqBars.length; i++) {
+          const bar = eqBars[i];
+          const spec = UI.eqBarsSpec[i] || UI.eqBarsSpec[0];
+          const kind = bar ? applyBarOrganicAnimation(bar, spec, i) : "";
+          if (kind) {
+            animatedCount++;
+            if (!modeHit) modeHit = kind;
+          }
+        }
+        if (eqContainer) safeCall(eqContainer, "setAlpha:", UI.eqAlphaPlaying);
+      });
+      eqMode = animatedCount > 0 ? modeHit : "static";
+      if (animatedCount === 0) {
+        log("WARN: CoreAnimation equalizer unavailable; using static 6-bar fallback");
       }
-      if (eqContainer) safeCall(eqContainer, "setAlpha:", UI.eqAlphaPlaying);
-    });
-    eqAnimating = true;
-    if (animatedCount === 0) {
-      log("WARN: CoreAnimation equalizer unavailable; using static 6-bar fallback");
     }
+    eqAnimating = true;
   } else {
+    setNativeWaveformRunning(false);
     safe("eqStop", () => {
       for (const bar of eqBars) {
         if (!bar) continue;
@@ -2549,6 +2842,7 @@ function attach(reason) {
         " parentFrame=" + JSON.stringify(parentFrame) +
         " cardFrame=" + JSON.stringify(frame) +
         " (" + resolved.detail + ")");
+      probeMediaControlSelectorsOnce();
       probeVisibilityAPIsOnce();
       registerObserversAndHooks();
       reconcileStaleOverlayFlags();
