@@ -1,15 +1,15 @@
-// HomeNowPlaying (v0.4.8) for jinsb
+// HomeNowPlaying (v0.4.9) for jinsb
 // Target: iPhone 17 Pro / iOS 27.2.1 (SpringBoard Home Screen Page 1 dock area)
 // Native iOS 27 Liquid Glass Now Playing card:
 //   - Attached directly to SBRootFolderView for guaranteed button & scrub bar hit-testing
-//   - Decoupled page/overlay (isPageHidden) & auto-hide (isIdleHidden) visibility with 0.5s heartbeat cooldown
+//   - Minimal single-source hooks (SBRootFolderView 4 scroll hooks + verified live properties only; zero hook conflicts)
+//   - Flicker-free bottom-edge slide (transform.translationY, alpha=1.0 always) + predictive Page 1 lock
 //   - Pure UIGlassEffect (zero duplicate custom rim/shadow) with MTMaterialView / UIBlurEffect fallbacks
-//   - Zero periodic card/glass/border redraws; transform-safe bounds+center geometry updates
-//   - Calm, never-resetting 120Hz GPU 6-bar equalizer (16pt max, 2.0-2.9s cycles, staggered wave offsets)
+//   - Calm verified CABasicAnimation 6-bar equalizer (15pt max, 0.68-1.15s half-cycle) with UIView timer auto-fallback
 //   - Multi-tier track skip (SBMediaController / MediaRemote / MPMusicPlayerController) + interactive seek bar
 // Compatible with both resident mode (resident.js) and bridge mode (Script.m).
 
-const VERSION = "0.4.8";
+const VERSION = "0.4.9";
 const TAG = 0x484E50;          // "HNP" (4738640)
 const BTN_PREV_TAG = 0x484E51;
 const BTN_TOGGLE_TAG = 0x484E52;
@@ -78,56 +78,34 @@ const UI = {
   artistHeight: 19,
   titleArtistGap: 2.5,         // tight Apple typography spacing (2..3pt)
 
-  // Calm, native-style 120Hz GPU 6-bar Equalizer (16pt max height, 2.5pt rounded capsules)
-  // 4-5 smooth easeInEaseOut keyframes with 2.0-2.9s cycles, restrained band amplitudes, and staggered offsets.
-  // Strictly guarded by isWaveformAnimating so periodic 1s updates NEVER reset or touch running animations.
+  // Calm 6-bar Equalizer (15pt max height, 2.5pt rounded capsules, 3pt resting dots)
+  // Uses verified CABasicAnimation("transform.scale.y", autoreverses=true, 0.68..1.15s half-cycle -> 1.36..2.30s round-trip)
+  // with actual duration readback; auto-switches to calm 0.38s UIView timer if CA duration is ignored by bridge.
   eqBarCount: 6,
   eqBarWidth: 2.5,
   eqBarGap: 2.2,
-  eqHeight: 18,
-  eqBaseHeight: 16,            // 16pt max bar height scaled symmetrically via anchorPoint (0.5, 0.5)
-  eqPausedScaleY: 0.18,        // ~2.9pt resting dot when paused
+  eqHeight: 17,
+  eqBaseHeight: 15,            // 15pt max bar height scaled symmetrically via anchorPoint (0.5, 0.5)
+  eqPausedScaleY: 0.20,        // 3.0pt resting dot when paused
   eqPlayingRestScaleY: 0.42,   // calm mid-height model transform while playing
   eqAlphaPlaying: 0.74,        // translucent vibrancy presence
   eqAlphaPaused: 0.24,
   eqPauseAnimDuration: 0.22,
+  eqFallbackInterval: 0.38,    // calm 0.38s timer fallback if CA setDuration: mismatches
+  eqFallbackAnimDuration: 0.36,
   eqBarsSpec: [
-    // Bar 0 (left outer): 0.20..0.42, 2.30s keyframe / 1.35s basic half-cycle
-    {
-      minScale: 0.20, maxScale: 0.42, duration: 2.30, basicDuration: 1.35, timeOffset: 0.00,
-      values: [0.22, 0.42, 0.20, 0.36, 0.22],
-      times:  [0.00, 0.28, 0.55, 0.80, 1.00]
-    },
-    // Bar 1 (left mid): 0.24..0.60, 2.70s keyframe / 1.55s basic half-cycle
-    {
-      minScale: 0.24, maxScale: 0.60, duration: 2.70, basicDuration: 1.55, timeOffset: 0.55,
-      values: [0.26, 0.58, 0.24, 0.52, 0.26],
-      times:  [0.00, 0.26, 0.54, 0.79, 1.00]
-    },
-    // Bar 2 (center-left): 0.28..0.78, 2.90s keyframe / 1.70s basic half-cycle
-    {
-      minScale: 0.28, maxScale: 0.78, duration: 2.90, basicDuration: 1.70, timeOffset: 1.15,
-      values: [0.30, 0.78, 0.28, 0.64, 0.30],
-      times:  [0.00, 0.25, 0.52, 0.78, 1.00]
-    },
-    // Bar 3 (center-right): 0.28..0.78, 2.00s keyframe / 1.15s basic half-cycle
-    {
-      minScale: 0.28, maxScale: 0.78, duration: 2.00, basicDuration: 1.15, timeOffset: 1.70,
-      values: [0.32, 0.74, 0.28, 0.68, 0.32],
-      times:  [0.00, 0.27, 0.56, 0.82, 1.00]
-    },
-    // Bar 4 (right mid): 0.24..0.60, 2.50s keyframe / 1.45s basic half-cycle
-    {
-      minScale: 0.24, maxScale: 0.60, duration: 2.50, basicDuration: 1.45, timeOffset: 0.85,
-      values: [0.24, 0.60, 0.28, 0.50, 0.24],
-      times:  [0.00, 0.24, 0.53, 0.77, 1.00]
-    },
-    // Bar 5 (right outer): 0.20..0.42, 2.10s keyframe / 1.25s basic half-cycle
-    {
-      minScale: 0.20, maxScale: 0.42, duration: 2.10, basicDuration: 1.25, timeOffset: 1.45,
-      values: [0.20, 0.40, 0.24, 0.42, 0.20],
-      times:  [0.00, 0.29, 0.58, 0.81, 1.00]
-    }
+    // Bar 0 (left outer): 0.22..0.45, 0.85s half-cycle (1.70s round-trip)
+    { minScale: 0.22, maxScale: 0.45, duration: 0.85, timeOffset: 0.00 },
+    // Bar 1 (left mid): 0.25..0.62, 1.02s half-cycle (2.04s round-trip)
+    { minScale: 0.25, maxScale: 0.62, duration: 1.02, timeOffset: 0.35 },
+    // Bar 2 (center-left): 0.28..0.80, 1.15s half-cycle (2.30s round-trip)
+    { minScale: 0.28, maxScale: 0.80, duration: 1.15, timeOffset: 0.72 },
+    // Bar 3 (center-right): 0.28..0.78, 0.68s half-cycle (1.36s round-trip)
+    { minScale: 0.28, maxScale: 0.78, duration: 0.68, timeOffset: 0.18 },
+    // Bar 4 (right mid): 0.25..0.60, 0.94s half-cycle (1.88s round-trip)
+    { minScale: 0.25, maxScale: 0.60, duration: 0.94, timeOffset: 0.56 },
+    // Bar 5 (right outer): 0.22..0.44, 0.76s half-cycle (1.52s round-trip)
+    { minScale: 0.22, maxScale: 0.44, duration: 0.76, timeOffset: 0.92 }
   ],
 
   // Middle row: interactive vibrancy capsule progress bar + restrained monospaced time labels
@@ -161,9 +139,10 @@ const UI = {
   buttonSpringStiffness: 380.0,
   buttonSpringDamping: 18.0,
 
-  // Snappy visibility fade durations & Auto-Hide defaults
-  fadeOutDuration: 0.11,       // crisp 110ms fade-out on drag start / folder open / overlay
-  fadeInDuration: 0.13,        // snappy 130ms predictive fade-in on return to Page 1
+  // Smooth bottom-edge slide durations (alpha stays 1.0 always -> zero glass/border flicker!)
+  slideOutDuration: 0.16,      // crisp slide off bottom edge
+  slideInDuration: 0.20,       // smooth rise back into dock area
+  slideExtraMargin: 48,        // extra pt past bottom edge to guarantee full clearance
   defaultAutoHideMinutes: 3    // 0 = disabled
 };
 
@@ -215,6 +194,8 @@ let artistLabel = null;
 let eqContainer = null;
 let eqBars = [];
 let isWaveformAnimating = false;
+let eqFallbackTimerStop = null;
+let eqFallbackPhaseStep = 0;
 let eqTrackSeed = 0;
 let eqAppliedTrackKey = "";
 let mcControlsProbed = false;
@@ -233,11 +214,12 @@ let toggleButton = null;
 let nextButton = null;
 
 let lastParentBounds = null;
+let lastCardHeight = UI.defaultHeight;
 let currentBlurChoice = "";
 let lastTrackWidth = 0;
 let lastTrackY = 0;
 
-// Visibility / overlay tracking (strictly decoupled: page/overlay vs idle auto-hide)
+// Visibility / overlay tracking (strictly decoupled: single-source page/overlay vs idle auto-hide)
 let isCardVisible = true;
 let isPageHidden = false;
 let isIdleHidden = false;
@@ -245,22 +227,12 @@ let lastPageHiddenReason = "home-page1";
 let lastPageHookMs = 0;
 let isHomeDragging = false;
 let homeDragToken = 0;
-let predictiveShowUntilMs = 0;
-const dismissingOverlayUntilMs = {
-  today: 0,
-  library: 0,
-  spotlight: 0,
-  folder: 0
-};
-let scrollNotifTargetBound = false;
+let predictiveLockUntilMs = 0;
+let dismissingSpotlightUntilMs = 0;
+let dismissingLibraryUntilMs = 0;
+let spotlightOverlayActive = false;
 let scrollDelegateLogged = false;
 const installedHookKeys = new Set();
-const overlayFlags = {
-  today: false,
-  library: false,
-  spotlight: false,
-  folder: false
-};
 let detectedProbesLogged = false;
 
 // Auto-Hide when paused / idle
@@ -680,7 +652,8 @@ function computePage1X(rfv, sv) {
   }, 0);
 }
 
-// Returns { visible: boolean, reason: string } describing whether card should be shown on Page 1.
+// Returns { visible: boolean, reason: string } using ONLY verified native SpringBoard properties
+// (zero rfc.todayViewController.view false positives, zero competing folder/today hookFlags).
 function evaluateHomePage1State() {
   return safe("evalPage1", () => {
     // 0. Immediate hide during active Home Screen horizontal page drag
@@ -689,166 +662,91 @@ function evaluateHomePage1State() {
     }
 
     const now = Date.now();
-    const skipToday = now < dismissingOverlayUntilMs.today;
-    const skipLibrary = now < dismissingOverlayUntilMs.library;
-    const skipSpotlight = now < dismissingOverlayUntilMs.spotlight;
-    const skipFolder = now < dismissingOverlayUntilMs.folder;
-    const predictiveReturn = now < predictiveShowUntilMs;
+    const predictiveLocked = now < predictiveLockUntilMs;
+    const skipSpotlight = now < dismissingSpotlightUntilMs;
+    const skipLibrary = now < dismissingLibraryUntilMs;
 
     const ic = getIconController();
     const im = getIconManager();
-    const rfc = getRootFolderController();
     const rfv = rootFolderView;
 
-    // 1. Today View (Widgets page) checks (skipped briefly while Today View is actively dismissing)
-    if (!skipToday) {
-      if (ic) {
-        if (canCall(ic, "isTodayViewOverlayPresented") && safeCall(ic, "isTodayViewOverlayPresented")) {
-          return { visible: false, reason: "today:SBIconController.isTodayViewOverlayPresented" };
-        }
-        if (canCall(ic, "isOverlayTodayViewVisible") && safeCall(ic, "isOverlayTodayViewVisible")) {
-          return { visible: false, reason: "today:SBIconController.isOverlayTodayViewVisible" };
-        }
-        if (canCall(ic, "isTodayViewVisible") && safeCall(ic, "isTodayViewVisible")) {
-          return { visible: false, reason: "today:SBIconController.isTodayViewVisible" };
-        }
+    // 1. Folder check (verified native property ONLY)
+    if (im && canCall(im, "hasOpenFolder") && safeCall(im, "hasOpenFolder")) {
+      return { visible: false, reason: "folder:SBHIconManager.hasOpenFolder" };
+    }
+
+    // 2. Spotlight / Search checks
+    if (!skipSpotlight) {
+      if (spotlightOverlayActive) {
+        return { visible: false, reason: "spotlight:active" };
       }
-      if (im) {
-        if (canCall(im, "isOverlayTodayViewVisible") && safeCall(im, "isOverlayTodayViewVisible")) {
-          return { visible: false, reason: "today:SBHIconManager.isOverlayTodayViewVisible" };
-        }
-        if (canCall(im, "isTodayViewVisible") && safeCall(im, "isTodayViewVisible")) {
-          return { visible: false, reason: "today:SBHIconManager.isTodayViewVisible" };
-        }
+      if (ic && canCall(ic, "isSpotlightVisible") && safeCall(ic, "isSpotlightVisible")) {
+        return { visible: false, reason: "spotlight:SBIconController.isSpotlightVisible" };
       }
-      if (rfc) {
-        if (canCall(rfc, "isOverlayTodayViewVisible") && safeCall(rfc, "isOverlayTodayViewVisible")) {
-          return { visible: false, reason: "today:SBRootFolderController.isOverlayTodayViewVisible" };
-        }
-        if (canCall(rfc, "isTodayViewVisible") && safeCall(rfc, "isTodayViewVisible")) {
-          return { visible: false, reason: "today:SBRootFolderController.isTodayViewVisible" };
-        }
-        for (const progSel of ["todayViewPresentationProgress", "leadingCustomViewVisibilityProgress"]) {
-          if (canCall(rfc, progSel)) {
-            const p = toSafeNumber(safeCall(rfc, progSel), 0);
-            if (p > 0.02) return { visible: false, reason: "today:rfc." + progSel + "=" + p.toFixed(2) };
-          }
-        }
-        if (canCall(rfc, "todayViewController")) {
-          const tvc = safeCall(rfc, "todayViewController");
-          const tv = tvc ? safeCall(tvc, "viewIfLoaded") || safeCall(tvc, "view") : null;
-          if (tv && isViewOnScreen(tv)) {
-            return { visible: false, reason: "today:rfc.todayViewController.view" };
-          }
-        }
+      if (im && canCall(im, "isSpotlightVisible") && safeCall(im, "isSpotlightVisible")) {
+        return { visible: false, reason: "spotlight:SBHIconManager.isSpotlightVisible" };
       }
-      if (rfv) {
-        for (const progSel of ["leadingCustomViewVisibilityProgress", "todayViewVisibilityProgress"]) {
-          if (canCall(rfv, progSel)) {
-            const p = toSafeNumber(safeCall(rfv, progSel), 0);
-            if (p > 0.02) return { visible: false, reason: "today:rfv." + progSel + "=" + p.toFixed(2) };
-          }
-        }
-        if (canCall(rfv, "isTodayViewVisible") && safeCall(rfv, "isTodayViewVisible")) {
-          return { visible: false, reason: "today:rfv.isTodayViewVisible" };
-        }
+      if (rfv && canCall(rfv, "searchVisibilityProgress")) {
+        const p = toSafeNumber(safeCall(rfv, "searchVisibilityProgress"), 0);
+        if (p > 0.05) return { visible: false, reason: "spotlight:rfv.searchVisibilityProgress=" + p.toFixed(2) };
       }
-      if (overlayFlags.today) {
-        return { visible: false, reason: "today:hookFlag" };
+      const winOverlay = checkVisibleOverlayWindows();
+      if (winOverlay && /^spotlight:/.test(winOverlay)) {
+        return { visible: false, reason: winOverlay };
       }
     }
 
-    // 2. App Library checks
+    // When predictive Page 1 landing lock is active, block intermediate-offset / mid-slide HIDDEN overwrites
+    if (predictiveLocked) {
+      return { visible: true, reason: "home-page1:predictive" };
+    }
+
+    // 3. Today View check (verified native properties ONLY — NO todayViewController.view false positives!)
+    if (im && canCall(im, "isOverlayTodayViewVisible") && safeCall(im, "isOverlayTodayViewVisible")) {
+      return { visible: false, reason: "today:SBHIconManager.isOverlayTodayViewVisible" };
+    }
+    if (rfv && canCall(rfv, "todayViewVisibilityProgress")) {
+      const p = toSafeNumber(safeCall(rfv, "todayViewVisibilityProgress"), 0);
+      if (p > 0.05) return { visible: false, reason: "today:rfv.todayViewVisibilityProgress=" + p.toFixed(2) };
+    }
+
+    // 4. App Library check (verified native properties ONLY)
     if (!skipLibrary) {
       if (im && canCall(im, "isMainDisplayLibraryViewVisible") && safeCall(im, "isMainDisplayLibraryViewVisible")) {
         return { visible: false, reason: "library:SBHIconManager.isMainDisplayLibraryViewVisible" };
       }
-      if (rfc) {
-        if (canCall(rfc, "isLibraryViewVisible") && safeCall(rfc, "isLibraryViewVisible")) {
-          return { visible: false, reason: "library:rfc.isLibraryViewVisible" };
-        }
-        if (canCall(rfc, "trailingCustomViewVisibilityProgress")) {
-          const p = toSafeNumber(safeCall(rfc, "trailingCustomViewVisibilityProgress"), 0);
-          if (p > 0.02) return { visible: false, reason: "library:rfc.trailingCustomViewVisibilityProgress=" + p.toFixed(2) };
-        }
-      }
       if (rfv && canCall(rfv, "trailingCustomViewVisibilityProgress")) {
         const p = toSafeNumber(safeCall(rfv, "trailingCustomViewVisibilityProgress"), 0);
-        if (p > 0.02) return { visible: false, reason: "library:rfv.trailingCustomViewVisibilityProgress=" + p.toFixed(2) };
-      }
-      if (overlayFlags.library) {
-        return { visible: false, reason: "library:hookFlag" };
+        if (p > 0.05) return { visible: false, reason: "library:rfv.trailingCustomViewVisibilityProgress=" + p.toFixed(2) };
       }
     }
 
-    // 3. Spotlight / Search checks
-    if (!skipSpotlight) {
-      for (const [label, obj] of [["ic", ic], ["im", im], ["rfc", rfc]]) {
-        if (!obj) continue;
-        if (canCall(obj, "isSpotlightVisible") && safeCall(obj, "isSpotlightVisible")) {
-          return { visible: false, reason: "spotlight:" + label + ".isSpotlightVisible" };
+    // 5. Home Page 1 index & settled scroll offset check
+    if (rfv && canCall(rfv, "currentPageIndex") && canCall(rfv, "firstIconPageIndex")) {
+      const curIdx = toSafeNumber(safeCall(rfv, "currentPageIndex"), NaN);
+      const firstIdx = toSafeNumber(safeCall(rfv, "firstIconPageIndex"), NaN);
+      if (Number.isFinite(curIdx) && Number.isFinite(firstIdx) && curIdx !== firstIdx) {
+        return {
+          visible: false,
+          reason: (curIdx < firstIdx ? "today:pageIndex(" + curIdx + "<" + firstIdx + ")" : "page2+:pageIndex(" + curIdx + "!=" + firstIdx + ")")
+        };
+      }
+    }
+
+    if (homeScrollView) {
+      const off = safeCall(homeScrollView, "contentOffset");
+      if (Array.isArray(off) && off.length >= 2 && Number.isFinite(off[0])) {
+        const ox = off[0];
+        if (ox < page1X - 18) {
+          return { visible: false, reason: "today:scrollOffset(ox=" + Math.round(ox) + ",page1X=" + Math.round(page1X) + ")" };
         }
-        if (canCall(obj, "isSearchVisible") && safeCall(obj, "isSearchVisible")) {
-          return { visible: false, reason: "spotlight:" + label + ".isSearchVisible" };
-        }
-      }
-      if (rfv && canCall(rfv, "searchVisibilityProgress")) {
-        const p = toSafeNumber(safeCall(rfv, "searchVisibilityProgress"), 0);
-        if (p > 0.02) return { visible: false, reason: "spotlight:rfv.searchVisibilityProgress=" + p.toFixed(2) };
-      }
-      if (overlayFlags.spotlight) {
-        return { visible: false, reason: "spotlight:hookFlag" };
-      }
-      const winOverlay = checkVisibleOverlayWindows();
-      if (winOverlay) {
-        if (!(skipToday && /^today:/.test(winOverlay)) && !(skipLibrary && /^library:/.test(winOverlay))) {
-          return { visible: false, reason: winOverlay };
+        if (Math.abs(ox - page1X) > 24) {
+          return { visible: false, reason: "page2+:scrollOffset(ox=" + Math.round(ox) + ",page1X=" + Math.round(page1X) + ")" };
         }
       }
     }
 
-    // 4. Open folder check (hide while inside a folder opened from Page 1)
-    if (!skipFolder) {
-      if (im && ((canCall(im, "hasOpenFolder") && safeCall(im, "hasOpenFolder")) ||
-          (canCall(im, "isFolderOpen") && safeCall(im, "isFolderOpen")))) {
-        return { visible: false, reason: "folder:SBHIconManager" };
-      }
-      if (rfc && canCall(rfc, "hasOpenFolder") && safeCall(rfc, "hasOpenFolder")) {
-        return { visible: false, reason: "folder:SBRootFolderController" };
-      }
-      if (overlayFlags.folder) {
-        return { visible: false, reason: "folder:hookFlag" };
-      }
-    }
-
-    // 5. Scroll position & page index check (skipped during brief predictive Page 1 deceleration window)
-    if (!predictiveReturn) {
-      if (homeScrollView) {
-        const off = safeCall(homeScrollView, "contentOffset");
-        if (Array.isArray(off) && off.length >= 2 && Number.isFinite(off[0])) {
-          const ox = off[0];
-          if (ox < page1X - 12) {
-            return { visible: false, reason: "today:scrollOffset(ox=" + Math.round(ox) + ",page1X=" + Math.round(page1X) + ")" };
-          }
-          if (Math.abs(ox - page1X) > 24) {
-            return { visible: false, reason: "page2+:scrollOffset(ox=" + Math.round(ox) + ",page1X=" + Math.round(page1X) + ")" };
-          }
-        }
-      }
-
-      if (rfv && canCall(rfv, "currentPageIndex") && canCall(rfv, "firstIconPageIndex")) {
-        const curIdx = toSafeNumber(safeCall(rfv, "currentPageIndex"), NaN);
-        const firstIdx = toSafeNumber(safeCall(rfv, "firstIconPageIndex"), NaN);
-        if (Number.isFinite(curIdx) && Number.isFinite(firstIdx) && curIdx !== firstIdx) {
-          if (curIdx < firstIdx) {
-            return { visible: false, reason: "today:pageIndex(" + curIdx + "<" + firstIdx + ")" };
-          }
-          return { visible: false, reason: "page2+:pageIndex(" + curIdx + "!=" + firstIdx + ")" };
-        }
-      }
-    }
-
-    return { visible: true, reason: predictiveReturn ? "home-page1:predictive" : "home-page1" };
+    return { visible: true, reason: "home-page1" };
   }, { visible: true, reason: "eval-fallback" });
 }
 
@@ -908,8 +806,14 @@ function updateAutoHideState(trigger, animated) {
   });
 }
 
+function computeCardSlideOffY() {
+  const bottomOff = prefNumber("bottomOffset", UI.minBottomOffset, UI.maxBottomOffset, UI.defaultBottomOffset);
+  return Math.round((lastCardHeight || UI.defaultHeight) + bottomOff + UI.slideExtraMargin);
+}
+
 // Unified visibility applier: combines decoupled isPageHidden & isIdleHidden.
-// Strictly caches isCardVisible and NEVER touches alpha, frame, hidden, or z-order unless state transitions.
+// Keeps alpha=1.0 ALWAYS and slides card cleanly off the bottom edge via transform.translationY
+// so UIGlassEffect never loses its backdrop pipeline or flashes borders!
 function applyCardVisibility(trigger, reason, animated) {
   if (!cardView) return;
   safe("applyVisibility", () => {
@@ -924,14 +828,16 @@ function applyCardVisibility(trigger, reason, animated) {
 
     isCardVisible = shouldShow;
     safeCall(cardView, "setUserInteractionEnabled:", shouldShow);
+    safeCall(cardView, "setAlpha:", 1.0);
 
-    const fadeDur = shouldShow ? UI.fadeInDuration : UI.fadeOutDuration;
+    const targetY = shouldShow ? 0 : computeCardSlideOffY();
+    const slideDur = shouldShow ? UI.slideInDuration : UI.slideOutDuration;
     const UIV = animated ? safeClass("UIView") : null;
     const canAnim = !!(UIV && canCall(UIV, "beginAnimations:context:") &&
       canCall(UIV, "setAnimationDuration:") && canCall(UIV, "commitAnimations"));
     if (canAnim) {
       safeCall(UIV, "beginAnimations:context:", null, null);
-      safeCall(UIV, "setAnimationDuration:", fadeDur);
+      safeCall(UIV, "setAnimationDuration:", slideDur);
       if (canCall(UIV, "setAnimationBeginsFromCurrentState:")) {
         safeCall(UIV, "setAnimationBeginsFromCurrentState:", true);
       }
@@ -939,14 +845,14 @@ function applyCardVisibility(trigger, reason, animated) {
         safeCall(UIV, "setAnimationCurve:", 2); // UIViewAnimationCurveEaseOut
       }
     }
-    safeCall(cardView, "setAlpha:", shouldShow ? 1.0 : 0.0);
+    safeCall(cardView, "setTransform:", [1, 0, 0, 1, 0, targetY]);
     if (canAnim) safeCall(UIV, "commitAnimations");
 
     syncProgressTimerState();
   });
 }
 
-// Page/overlay visibility evaluator: ONLY called by scroll/page/overlay/folder hooks (and heartbeat after 0.5s cooldown).
+// Page/overlay visibility evaluator: ONLY called by minimal single-source hooks (and heartbeat after 0.5s cooldown).
 function applyCardPageVisibility(trigger, animated) {
   if (!cardView) return;
   safe("applyPageVisibility", () => {
@@ -966,7 +872,7 @@ function applyCardPageVisibility(trigger, animated) {
   });
 }
 
-// Target identity helpers (strictly match Home Screen page scrollView / rootFolderView only)
+// Target identity helper (strictly matches Home Screen page scrollView only; never interferes with scrub bar/folders)
 function isTargetHomeScrollView(sv) {
   if (!sv || !homeScrollView || isScrubbing) return false;
   return safe("isTargetHomeSV", () => {
@@ -976,16 +882,7 @@ function isTargetHomeScrollView(sv) {
   }, false);
 }
 
-function isTargetRootFolder(obj) {
-  if (!obj || !rootFolderView) return false;
-  return safe("isTargetRootFolder", () => {
-    if (obj === rootFolderView) return true;
-    if (canCall(obj, "isEqual:")) return !!safeCall(obj, "isEqual:", rootFolderView);
-    return false;
-  }, false);
-}
-
-// Discrete Home Screen scroll / page transition handlers (1-shot per gesture; ZERO per-frame work)
+// Single-source Home Screen scroll transition handlers (SBRootFolderView delegate ONLY; ZERO per-frame hooks)
 function predictWillLandOnPage1(sv, velocity) {
   if (!sv) return false;
   return safe("predictPage1", () => {
@@ -1012,12 +909,12 @@ function predictWillLandOnPage1(sv, velocity) {
 function onHomeDragBegan(trigger) {
   if (!active || !cardView || isScrubbing) return;
   const token = ++homeDragToken;
-  predictiveShowUntilMs = 0;
+  predictiveLockUntilMs = 0;
   isHomeDragging = true;
   applyCardPageVisibility(trigger, true);
 
-  // Watchdog: clear dragging state if gesture was cancelled by system overlay without end callback
-  after(2.5, () => {
+  // Watchdog: clear dragging state if gesture was cancelled by system overlay without DidEnd callback
+  after(2.0, () => {
     if (!active || token !== homeDragToken || !isHomeDragging) return;
     const stillMoving = homeScrollView && (
       (canCall(homeScrollView, "isDragging") && !!safeCall(homeScrollView, "isDragging")) ||
@@ -1025,8 +922,7 @@ function onHomeDragBegan(trigger) {
     );
     if (!stillMoving) {
       isHomeDragging = false;
-      predictiveShowUntilMs = 0;
-      reconcileStaleOverlayFlags();
+      predictiveLockUntilMs = 0;
       applyCardPageVisibility("drag-watchdog", true);
     }
   });
@@ -1034,110 +930,47 @@ function onHomeDragBegan(trigger) {
 
 function onHomeWillEndDragging(trigger, sv, velocity) {
   if (!active || !cardView || isScrubbing) return;
-  if (!predictWillLandOnPage1(sv, velocity)) return;
-
-  // Target is confirmed to be Page 1: start snappy 0.13s fade-in IMMEDIATELY without waiting for deceleration!
   const token = ++homeDragToken;
-  isHomeDragging = false;
-  overlayFlags.today = false;
-  overlayFlags.library = false;
-  predictiveShowUntilMs = Date.now() + 650;
-  dismissingOverlayUntilMs.today = Date.now() + 550;
-  dismissingOverlayUntilMs.library = Date.now() + 550;
-  applyCardPageVisibility(trigger + "->page1", true);
 
-  // Reconcile after deceleration finishes in case user cancelled or landed elsewhere
-  after(0.70, () => {
-    if (!active || token !== homeDragToken) return;
-    predictiveShowUntilMs = 0;
-    reconcileStaleOverlayFlags();
-    applyCardPageVisibility("predictive-verify", true);
-  });
-}
+  if (predictWillLandOnPage1(sv, velocity)) {
+    // Landing on Page 1 confirmed: slide back in IMMEDIATELY and lock against mid-scroll HIDDEN overwrites!
+    isHomeDragging = false;
+    predictiveLockUntilMs = Date.now() + 550;
+    applyCardPageVisibility(trigger + "->page1", true);
 
-function onHomeDragEnded(trigger, willDecelerate) {
-  if (!active || !cardView) return;
-  if (willDecelerate) {
-    // Keep predictive fade-in untouched while decelerating; verify once settled
-    const token = ++homeDragToken;
-    after(0.75, () => {
+    // Safety verification after deceleration finishes in case user cancelled
+    after(0.60, () => {
       if (!active || token !== homeDragToken) return;
-      const stillMoving = homeScrollView && (
-        (canCall(homeScrollView, "isDragging") && !!safeCall(homeScrollView, "isDragging")) ||
-        (canCall(homeScrollView, "isDecelerating") && !!safeCall(homeScrollView, "isDecelerating"))
-      );
-      if (!stillMoving) {
-        predictiveShowUntilMs = 0;
-        isHomeDragging = false;
-        reconcileStaleOverlayFlags();
-        applyCardPageVisibility("decel-settle", true);
-      }
+      predictiveLockUntilMs = 0;
+      applyCardPageVisibility("predictive-verify", true);
     });
     return;
   }
 
-  // Guard against mid-deceleration delegate/notification callbacks clobbering an active predictive fade-in
-  const stillDecelerating = homeScrollView && canCall(homeScrollView, "isDecelerating") && !!safeCall(homeScrollView, "isDecelerating");
-  if (stillDecelerating && Date.now() < predictiveShowUntilMs) {
-    return;
-  }
-
-  isHomeDragging = false;
-  predictiveShowUntilMs = 0;
-  homeDragToken++;
-  reconcileStaleOverlayFlags();
-  applyCardPageVisibility(trigger, true);
+  // Leaving Page 1 (or scrolling between non-Page-1 pages): remain hidden and clear dragging once settled
+  after(0.65, () => {
+    if (!active || token !== homeDragToken || !isHomeDragging) return;
+    const stillMoving = homeScrollView && (
+      (canCall(homeScrollView, "isDragging") && !!safeCall(homeScrollView, "isDragging")) ||
+      (canCall(homeScrollView, "isDecelerating") && !!safeCall(homeScrollView, "isDecelerating"))
+    );
+    if (!stillMoving) {
+      isHomeDragging = false;
+      applyCardPageVisibility("scroll-settle", true);
+    }
+  });
 }
 
-function onPageIndexChanged(trigger) {
+function onHomeScrollSettled(trigger) {
   if (!active || !cardView) return;
-  // Do not interrupt an in-flight predictive Page 1 fade-in while contentOffset is still sliding
-  if (Date.now() < predictiveShowUntilMs) {
-    applyCardPageVisibility(trigger, true);
-    return;
-  }
   isHomeDragging = false;
+  predictiveLockUntilMs = 0;
   homeDragToken++;
   reconcileStaleOverlayFlags();
   applyCardPageVisibility(trigger, true);
-  after(0.06, () => {
-    if (!active || isHomeDragging || Date.now() < predictiveShowUntilMs) return;
-    reconcileStaleOverlayFlags();
-    applyCardPageVisibility(trigger + "+settle", true);
-  });
 }
 
-function onOverlayWillAppear(flagName, trigger) {
-  overlayFlags[flagName] = true;
-  dismissingOverlayUntilMs[flagName] = 0;
-  predictiveShowUntilMs = 0;
-  if (active) applyCardPageVisibility(trigger, true);
-}
-
-function onOverlayWillDisappear(flagName, trigger) {
-  overlayFlags[flagName] = false;
-  dismissingOverlayUntilMs[flagName] = Date.now() + 550;
-  if (!active) return;
-  reconcileStaleOverlayFlags();
-  applyCardPageVisibility(trigger, true);
-  // Verify after dismissal animation completes in case an interactive gesture was cancelled
-  after(0.60, () => {
-    if (!active) return;
-    dismissingOverlayUntilMs[flagName] = 0;
-    reconcileStaleOverlayFlags();
-    applyCardPageVisibility(trigger + "+verify", true);
-  });
-}
-
-function onOverlayDidDisappear(flagName, trigger) {
-  overlayFlags[flagName] = false;
-  dismissingOverlayUntilMs[flagName] = 0;
-  if (!active) return;
-  reconcileStaleOverlayFlags();
-  applyCardPageVisibility(trigger, true);
-}
-
-// Clear potentially stale hook flags after interactive swipe cancellation or folder close
+// Reconcile only dragging & Spotlight state (Today/Library/Folder use live native properties directly)
 function reconcileStaleOverlayFlags() {
   safe("reconcileFlags", () => {
     if (isHomeDragging && homeScrollView) {
@@ -1147,44 +980,14 @@ function reconcileStaleOverlayFlags() {
         isHomeDragging = false;
       }
     }
-    if (overlayFlags.today) {
+    if (spotlightOverlayActive) {
       const ic = getIconController();
-      const rfc = getRootFolderController();
-      const liveToday =
-        (ic && canCall(ic, "isTodayViewOverlayPresented") && !!safeCall(ic, "isTodayViewOverlayPresented")) ||
-        (rfc && canCall(rfc, "isTodayViewVisible") && !!safeCall(rfc, "isTodayViewVisible")) ||
-        (rfc && canCall(rfc, "leadingCustomViewVisibilityProgress") && toSafeNumber(safeCall(rfc, "leadingCustomViewVisibilityProgress"), 0) > 0.02);
-      const tvc = rfc && canCall(rfc, "todayViewController") ? safeCall(rfc, "todayViewController") : null;
-      const tv = tvc ? (safeCall(tvc, "viewIfLoaded") || safeCall(tvc, "view")) : null;
-      if (!liveToday && (!tv || !isViewOnScreen(tv))) {
-        overlayFlags.today = false;
-      }
-    }
-    if (overlayFlags.library) {
       const im = getIconManager();
-      const rfc = getRootFolderController();
-      const liveLib =
-        (im && canCall(im, "isMainDisplayLibraryViewVisible") && !!safeCall(im, "isMainDisplayLibraryViewVisible")) ||
-        (rfc && canCall(rfc, "trailingCustomViewVisibilityProgress") && toSafeNumber(safeCall(rfc, "trailingCustomViewVisibilityProgress"), 0) > 0.02);
-      if (!liveLib) overlayFlags.library = false;
-    }
-    if (overlayFlags.spotlight) {
-      const ic = getIconController();
-      const rfc = getRootFolderController();
       const liveSpot =
         (ic && canCall(ic, "isSpotlightVisible") && !!safeCall(ic, "isSpotlightVisible")) ||
-        (rfc && canCall(rfc, "isSearchVisible") && !!safeCall(rfc, "isSearchVisible")) ||
+        (im && canCall(im, "isSpotlightVisible") && !!safeCall(im, "isSpotlightVisible")) ||
         /^spotlight:/.test(checkVisibleOverlayWindows());
-      if (!liveSpot) overlayFlags.spotlight = false;
-    }
-    if (overlayFlags.folder) {
-      const im = getIconManager();
-      const rfc = getRootFolderController();
-      const liveFolder =
-        (im && ((canCall(im, "hasOpenFolder") && !!safeCall(im, "hasOpenFolder")) ||
-                (canCall(im, "isFolderOpen") && !!safeCall(im, "isFolderOpen")))) ||
-        (rfc && canCall(rfc, "hasOpenFolder") && !!safeCall(rfc, "hasOpenFolder"));
-      if (!liveFolder) overlayFlags.folder = false;
+      if (!liveSpot) spotlightOverlayActive = false;
     }
   });
 }
@@ -1873,20 +1676,7 @@ function ensureActionTarget() {
         "hnp_btnCancel:": ["v24@0:8@16", (self, orig, sender) => springButtonRelease(sender)],
         "hnp_scrub:": ["v24@0:8@16", (self, orig, gesture) => handleScrubGesture(gesture)],
         "hnp_scrubTap:": ["v24@0:8@16", (self, orig, gesture) => handleScrubTap(gesture)],
-        "hnp_mediaChanged:": ["v24@0:8@16", () => scheduleMediaRefresh(0.15, "notif")],
-        "hnp_scrollBegin:": ["v24@0:8@16", () => {
-          if (!active || isScrubbing) return;
-          onHomeDragBegan("notif:scrollBegin");
-        }],
-        "hnp_scrollEndDrag:": ["v24@0:8@16", () => {
-          if (!active) return;
-          const isDecel = !!(homeScrollView && canCall(homeScrollView, "isDecelerating") && safeCall(homeScrollView, "isDecelerating"));
-          onHomeDragEnded("notif:scrollEndDrag", isDecel);
-        }],
-        "hnp_scrollEvent:": ["v24@0:8@16", () => {
-          if (!active) return;
-          onHomeDragEnded("notif:scrollEnd", false);
-        }]
+        "hnp_mediaChanged:": ["v24@0:8@16", () => scheduleMediaRefresh(0.15, "notif")]
       });
       if (TargetCls && canCall(TargetCls, "alloc")) {
         const inst = TargetCls.call("alloc");
@@ -1945,20 +1735,7 @@ function registerObserversAndHooks() {
     });
   }
 
-  // Bind 1-shot scroll start/end notifications on homeScrollView only (ZERO per-frame notifications)
-  if (target && homeScrollView && !scrollNotifTargetBound) {
-    safe("registerScrollNotifs", () => {
-      const NC = safeClass("NSNotificationCenter");
-      const nc = NC ? safeCall(NC, "defaultCenter") : null;
-      if (!nc) return;
-      safeCall(nc, "addObserver:selector:name:object:", target, "hnp_scrollBegin:", "_UIScrollViewWillBeginDraggingNotification", homeScrollView);
-      safeCall(nc, "addObserver:selector:name:object:", target, "hnp_scrollEndDrag:", "_UIScrollViewDidEndDraggingNotification", homeScrollView);
-      safeCall(nc, "addObserver:selector:name:object:", target, "hnp_scrollEvent:", "_UIScrollViewDidEndDeceleratingNotification", homeScrollView);
-      safeCall(nc, "addObserver:selector:name:object:", target, "hnp_scrollEvent:", "_UIScrollViewAnimationEndedNotification", homeScrollView);
-      scrollNotifTargetBound = true;
-    });
-  }
-
+  // Minimal single-source low-frequency hooks ONLY (zero overlapping scroll/folder/notification hooks)
   if (typeof hook === "function") {
     const svCls = homeScrollView ? classNameOf(homeScrollView) : "";
     const svDel = (homeScrollView && canCall(homeScrollView, "delegate")) ? safeCall(homeScrollView, "delegate") : null;
@@ -1998,6 +1775,7 @@ function registerObserversAndHooks() {
       if (active) {
         displayOff = false;
         isHomeDragging = false;
+        predictiveLockUntilMs = 0;
         reconcileStaleOverlayFlags();
         applyCardPageVisibility("home-appear", false);
         scheduleMediaRefresh(0.1, "home-appear");
@@ -2009,102 +1787,34 @@ function registerObserversAndHooks() {
       syncEqualizerState(false);
     });
 
-    // 1. ScrollView-level 1-shot hooks on SBIconScrollView (NO per-frame scrollViewDidScroll:!)
-    // Strictly filtered to homeScrollView via isTargetHomeScrollView(self) so scrub bar & folders never interfere.
-    const scrollViewClasses = [];
-    for (const c of [svCls, "SBIconScrollView"]) {
-      if (c && c.charAt(0) !== "<" && !scrollViewClasses.includes(c)) scrollViewClasses.push(c);
-    }
-    for (const c of scrollViewClasses) {
-      tryHook(c, "_bs_willBeginScrolling", (self, orig) => {
-        orig();
-        if (isTargetHomeScrollView(self)) onHomeDragBegan(c + "._bs_willBeginScrolling");
-      });
-      tryHook(c, "_bs_didEndScrolling", (self, orig) => {
-        orig();
-        if (isTargetHomeScrollView(self)) onHomeDragEnded(c + "._bs_didEndScrolling", false);
-      });
-      tryHook(c, "_scrollViewWillBeginDragging", (self, orig) => {
-        orig();
-        if (isTargetHomeScrollView(self)) onHomeDragBegan(c + "._scrollViewWillBeginDragging");
-      });
-      tryHook(c, "_scrollViewDidEndDraggingForDelegateWithDeceleration:", (self, orig, decel) => {
-        orig();
-        if (isTargetHomeScrollView(self)) onHomeDragEnded(c + "._scrollViewDidEndDragging", !!decel);
-      });
-      tryHook(c, "_scrollViewDidEndDeceleratingForDelegate", (self, orig) => {
-        orig();
-        if (isTargetHomeScrollView(self)) onHomeDragEnded(c + "._scrollViewDidEndDecelerating", false);
-      });
-      tryHook(c, "_scrollViewAnimationEnded:finished:", (self, orig) => {
-        orig();
-        if (isTargetHomeScrollView(self)) onHomeDragEnded(c + "._scrollViewAnimationEnded", false);
-      });
-    }
+    // 1. Single-source scroll delegate hooks on SBRootFolderView ONLY (4 hooks; ZERO per-frame hooks!)
+    tryHook("SBRootFolderView", "scrollViewWillBeginDragging:", (self, orig, sv) => {
+      orig();
+      if (isTargetHomeScrollView(sv)) onHomeDragBegan("SBRootFolderView.scrollViewWillBeginDragging:");
+    });
+    tryHook("SBRootFolderView", "scrollViewWillEndDragging:withVelocity:targetContentOffset:", (self, orig, sv, velocity) => {
+      orig();
+      if (isTargetHomeScrollView(sv)) onHomeWillEndDragging("SBRootFolderView.scrollViewWillEndDragging:", sv, velocity);
+    });
+    tryHook("SBRootFolderView", "scrollViewDidEndDecelerating:", (self, orig, sv) => {
+      orig();
+      if (isTargetHomeScrollView(sv)) onHomeScrollSettled("SBRootFolderView.scrollViewDidEndDecelerating:");
+    });
+    tryHook("SBRootFolderView", "scrollViewDidEndScrollingAnimation:", (self, orig, sv) => {
+      orig();
+      if (isTargetHomeScrollView(sv)) onHomeScrollSettled("SBRootFolderView.scrollViewDidEndScrollingAnimation:");
+    });
 
-    // 2. Delegate scroll & page-index 1-shot hooks on live delegate + SBRootFolderView + SBFolderView
-    const delegateClasses = [];
-    for (const c of [delCls, "SBRootFolderView", "SBFolderView", "SBRootFolderController"]) {
-      if (c && c.charAt(0) !== "<" && !delegateClasses.includes(c)) delegateClasses.push(c);
-    }
-    for (const c of delegateClasses) {
-      tryHook(c, "scrollViewWillBeginDragging:", (self, orig, sv) => {
-        orig();
-        if (isTargetHomeScrollView(sv)) onHomeDragBegan(c + ".scrollViewWillBeginDragging:");
-      });
-      tryHook(c, "scrollViewWillEndDragging:withVelocity:targetContentOffset:", (self, orig, sv, velocity) => {
-        orig();
-        if (isTargetHomeScrollView(sv)) onHomeWillEndDragging(c + ".scrollViewWillEndDragging:", sv, velocity);
-      });
-      tryHook(c, "scrollViewDidEndDragging:willDecelerate:", (self, orig, sv, decel) => {
-        orig();
-        if (isTargetHomeScrollView(sv)) onHomeDragEnded(c + ".scrollViewDidEndDragging:", !!decel);
-      });
-      tryHook(c, "scrollViewDidEndDecelerating:", (self, orig, sv) => {
-        orig();
-        if (isTargetHomeScrollView(sv)) onHomeDragEnded(c + ".scrollViewDidEndDecelerating:", false);
-      });
-      tryHook(c, "scrollViewDidEndScrollingAnimation:", (self, orig, sv) => {
-        orig();
-        if (isTargetHomeScrollView(sv)) onHomeDragEnded(c + ".scrollViewDidEndScrollingAnimation:", false);
-      });
-      tryHook(c, "setCurrentPageIndex:animated:", (self, orig) => {
-        orig();
-        if (isTargetRootFolder(self) || isKindOf(self, "SBRootFolderController")) {
-          onPageIndexChanged(c + ".setCurrentPageIndex:animated:");
-        }
-      });
-      tryHook(c, "setCurrentPageIndex:animated:completion:", (self, orig) => {
-        orig();
-        if (isTargetRootFolder(self) || isKindOf(self, "SBRootFolderController")) {
-          onPageIndexChanged(c + ".setCurrentPageIndex:animated:completion:");
-        }
-      });
-      tryHook(c, "_currentPageIndexDidChange", (self, orig) => {
-        orig();
-        if (isTargetRootFolder(self) || isKindOf(self, "SBRootFolderController")) {
-          onPageIndexChanged(c + "._currentPageIndexDidChange");
-        }
-      });
-      tryHook(c, "currentPageIndexDidChange", (self, orig) => {
-        orig();
-        if (isTargetRootFolder(self) || isKindOf(self, "SBRootFolderController")) {
-          onPageIndexChanged(c + ".currentPageIndexDidChange");
-        }
-      });
-    }
-
-    // 3. Instant Folder open / close hooks (predictive show on close/viewWillDisappear)
-    const onFolderOpen = (trig) => onOverlayWillAppear("folder", trig);
-    const onFolderClose = (trig) => onOverlayWillDisappear("folder", trig);
-
+    // 2. Folder open / close via SBHIconManager ONLY (evaluates live SBHIconManager.hasOpenFolder; zero hookFlag bounce!)
     for (const sel of [
       "openFolderIcon:location:animated:withCompletion:",
       "pushExpandedIcon:location:context:animated:completionHandler:"
     ]) {
       tryHook("SBHIconManager", sel, (self, orig) => {
         orig();
-        onFolderOpen("SBHIconManager." + sel);
+        if (!active) return;
+        predictiveLockUntilMs = 0;
+        applyCardPageVisibility("SBHIconManager." + sel, true);
       });
     }
     for (const sel of [
@@ -2113,102 +1823,40 @@ function registerObserversAndHooks() {
     ]) {
       tryHook("SBHIconManager", sel, (self, orig) => {
         orig();
-        onFolderClose("SBHIconManager." + sel);
-      });
-    }
-    for (const sel of [
-      "openFolder:animated:completion:",
-      "pushNestedViewController:animated:withCompletion:"
-    ]) {
-      tryHook("SBRootFolderController", sel, (self, orig) => {
-        orig();
-        onFolderOpen("SBRootFolderController." + sel);
-      });
-    }
-    for (const sel of [
-      "closeFolderAnimated:completion:",
-      "popNestedViewControllerAnimated:withCompletion:"
-    ]) {
-      tryHook("SBRootFolderController", sel, (self, orig) => {
-        orig();
-        onFolderClose("SBRootFolderController." + sel);
-      });
-    }
-    for (const folderCls of ["SBFloatyFolderController", "SBFolderController"]) {
-      tryHook(folderCls, "viewWillAppear:", (self, orig) => {
-        orig();
-        if (!isKindOf(self, "SBRootFolderController")) onFolderOpen(folderCls + ".viewWillAppear:");
-      });
-      tryHook(folderCls, "viewWillDisappear:", (self, orig) => {
-        orig();
-        if (!isKindOf(self, "SBRootFolderController")) onFolderClose(folderCls + ".viewWillDisappear:");
-      });
-      tryHook(folderCls, "viewDidDisappear:", (self, orig) => {
-        orig();
-        if (!isKindOf(self, "SBRootFolderController")) onOverlayDidDisappear("folder", folderCls + ".viewDidDisappear:");
+        if (!active) return;
+        applyCardPageVisibility("SBHIconManager." + sel, true);
       });
     }
 
-    // 4. Discrete Today View overlay hooks (predictive show on viewWillDisappear / dismiss)
-    for (const todayCls of ["SBTodayViewController", "SBHTodayViewController", "SBHOverlayTodayViewController"]) {
-      tryHook(todayCls, "viewWillAppear:", (self, orig) => {
-        orig();
-        onOverlayWillAppear("today", todayCls + ".viewWillAppear:");
-      });
-      tryHook(todayCls, "viewWillDisappear:", (self, orig) => {
-        orig();
-        onOverlayWillDisappear("today", todayCls + ".viewWillDisappear:");
-      });
-      tryHook(todayCls, "viewDidDisappear:", (self, orig) => {
-        orig();
-        onOverlayDidDisappear("today", todayCls + ".viewDidDisappear:");
-      });
-    }
+    // 3. Today View overlay toggle via SBIconController (evaluates live native properties)
     tryHook("SBIconController", "presentTodayViewOverlayAnimated:", (self, orig) => {
       orig();
-      onOverlayWillAppear("today", "SBIconController.presentTodayViewOverlay");
+      if (!active) return;
+      predictiveLockUntilMs = 0;
+      applyCardPageVisibility("SBIconController.presentTodayViewOverlay", true);
     });
     tryHook("SBIconController", "dismissTodayViewOverlayAnimated:", (self, orig) => {
       orig();
-      onOverlayWillDisappear("today", "SBIconController.dismissTodayViewOverlay");
-    });
-    tryHook("SBRootFolderController", "setTodayViewVisible:", (self, orig, vis) => {
-      orig();
-      if (vis) onOverlayWillAppear("today", "SBRootFolderController.setTodayViewVisible:1");
-      else onOverlayWillDisappear("today", "SBRootFolderController.setTodayViewVisible:0");
+      if (!active) return;
+      applyCardPageVisibility("SBIconController.dismissTodayViewOverlay", true);
     });
 
-    // 5. Discrete App Library hooks (predictive show on viewWillDisappear / dismiss)
+    // 4. App Library discrete hooks via SBHLibraryViewController
     tryHook("SBHLibraryViewController", "viewWillAppear:", (self, orig) => {
       orig();
-      onOverlayWillAppear("library", "SBHLibraryViewController.viewWillAppear:");
+      if (!active) return;
+      predictiveLockUntilMs = 0;
+      dismissingLibraryUntilMs = 0;
+      applyCardPageVisibility("SBHLibraryViewController.viewWillAppear:", true);
     });
     tryHook("SBHLibraryViewController", "viewWillDisappear:", (self, orig) => {
       orig();
-      onOverlayWillDisappear("library", "SBHLibraryViewController.viewWillDisappear:");
-    });
-    tryHook("SBHLibraryViewController", "viewDidDisappear:", (self, orig) => {
-      orig();
-      onOverlayDidDisappear("library", "SBHLibraryViewController.viewDidDisappear:");
-    });
-    tryHook("SBHModalLibraryPresenter", "presentLibraryAnimated:completion:", (self, orig) => {
-      orig();
-      onOverlayWillAppear("library", "SBHModalLibraryPresenter.presentLibrary");
-    });
-    tryHook("SBHModalLibraryPresenter", "dismissLibraryAnimated:completion:", (self, orig) => {
-      orig();
-      onOverlayWillDisappear("library", "SBHModalLibraryPresenter.dismissLibrary");
-    });
-    tryHook("SBHIconManager", "presentModalLibraryViewControllerAnimated:", (self, orig) => {
-      orig();
-      onOverlayWillAppear("library", "SBHIconManager.presentModalLibrary");
-    });
-    tryHook("SBHIconManager", "dismissModalLibraryViewControllerAnimated:", (self, orig) => {
-      orig();
-      onOverlayWillDisappear("library", "SBHIconManager.dismissModalLibrary");
+      if (!active) return;
+      dismissingLibraryUntilMs = Date.now() + 450;
+      applyCardPageVisibility("SBHLibraryViewController.viewWillDisappear:", true);
     });
 
-    // 6. Discrete Spotlight / Search hooks (predictive show on viewWillDisappear!)
+    // 5. Spotlight / Search discrete hooks (predictive show on viewWillDisappear)
     for (const spotCls of [
       "SBSpotlightMultiplexingViewController",
       "SPUIRemoteSearchViewController",
@@ -2217,21 +1865,22 @@ function registerObserversAndHooks() {
     ]) {
       tryHook(spotCls, "viewWillAppear:", (self, orig) => {
         orig();
-        onOverlayWillAppear("spotlight", spotCls + ".viewWillAppear:");
+        spotlightOverlayActive = true;
+        dismissingSpotlightUntilMs = 0;
+        predictiveLockUntilMs = 0;
+        if (active) applyCardPageVisibility(spotCls + ".viewWillAppear:", true);
       });
       tryHook(spotCls, "viewWillDisappear:", (self, orig) => {
         orig();
-        onOverlayWillDisappear("spotlight", spotCls + ".viewWillDisappear:");
-      });
-      tryHook(spotCls, "viewDidDisappear:", (self, orig) => {
-        orig();
-        onOverlayDidDisappear("spotlight", spotCls + ".viewDidDisappear:");
+        spotlightOverlayActive = false;
+        dismissingSpotlightUntilMs = Date.now() + 500;
+        if (active) applyCardPageVisibility(spotCls + ".viewWillDisappear:", true);
       });
     }
 
     hooksInstalled = true;
     if (newlyHooked.length) {
-      log("Installed low-frequency hooks (" + newlyHooked.length + ", total=" + installedHookKeys.size + "): " + newlyHooked.join(", "));
+      log("Installed single-source hooks (" + newlyHooked.length + ", total=" + installedHookKeys.size + "): " + newlyHooked.join(", "));
     }
   }
 
@@ -2272,14 +1921,13 @@ function registerObserversAndHooks() {
 }
 
 function unregisterObservers() {
-  if ((observersRegistered || scrollNotifTargetBound) && actionTarget) {
+  if (observersRegistered && actionTarget) {
     safe("unregisterNotifications", () => {
       const NC = safeClass("NSNotificationCenter");
       const nc = NC ? safeCall(NC, "defaultCenter") : null;
       if (nc) safeCall(nc, "removeObserver:", actionTarget);
     });
     observersRegistered = false;
-    scrollNotifTargetBound = false;
   }
 }
 
@@ -2765,27 +2413,16 @@ function updateSpecularRim(w, h, cornerRadius, choice) {
   }
 }
 
-// ---------------- Calm 120Hz GPU 6-bar Equalizer (strict isWaveformAnimating no-reset guard) ----------------
+// ---------------- Calm Verified 6-bar Equalizer (CABasicAnimation + actualDur readback + UIView timer fallback) ----------------
 function equalizerWidth() {
   return Math.ceil(UI.eqBarCount * UI.eqBarWidth + (UI.eqBarCount - 1) * UI.eqBarGap);
 }
 
-// Build a genuine native ObjC NSMutableArray<NSNumber *> so CAKeyframeAnimation receives native NSArray values
-function makeNSNumberArray(nums) {
-  const NSMutArr = safeClass("NSMutableArray");
-  if (NSMutArr && canCall(NSMutArr, "arrayWithCapacity:")) {
-    const arr = safeCall(NSMutArr, "arrayWithCapacity:", nums.length);
-    if (arr && canCall(arr, "addObject:")) {
-      for (let i = 0; i < nums.length; i++) {
-        const n = makeNSNumber(nums[i]);
-        if (n !== null && n !== undefined) safeCall(arr, "addObject:", n);
-      }
-      if (!canCall(arr, "count") || toSafeNumber(safeCall(arr, "count"), 0) === nums.length) {
-        return arr;
-      }
-    }
+function stopEqFallbackTimer() {
+  if (eqFallbackTimerStop) {
+    safe("stopEqFallback", () => eqFallbackTimerStop());
+    eqFallbackTimerStop = null;
   }
-  return nums.map(v => makeNSNumber(v));
 }
 
 function setEqBarsScale(scaleY, targetAlpha, animate) {
@@ -2805,6 +2442,7 @@ function setEqBarsScale(scaleY, targetAlpha, animate) {
     for (let i = 0; i < eqBars.length; i++) {
       const bar = eqBars[i];
       if (!bar) continue;
+      safeCall(bar, "setBounds:", [0, 0, UI.eqBarWidth, UI.eqBaseHeight]);
       safeCall(bar, "setTransform:", xf);
     }
     if (eqContainer && typeof targetAlpha === "number") {
@@ -2816,66 +2454,71 @@ function setEqBarsScale(scaleY, targetAlpha, animate) {
   });
 }
 
-function applyBarGPUAnimation(bar, spec, barIndex) {
+function stepEqFallbackTimer() {
+  if (!active || !isWaveformAnimating || !mediaState.hasTrack || !mediaState.isPlaying || !isHomeScreenVisible() || isScrubbing) {
+    syncEqualizerState(false);
+    return;
+  }
+  safe("eqFallbackTick", () => {
+    eqFallbackPhaseStep++;
+    const t = eqFallbackPhaseStep * UI.eqFallbackInterval;
+    const UIV = safeClass("UIView");
+    const canUIAnim = !!(UIV && canCall(UIV, "beginAnimations:context:") &&
+      canCall(UIV, "setAnimationDuration:") && canCall(UIV, "commitAnimations"));
+    if (canUIAnim) {
+      safeCall(UIV, "beginAnimations:context:", null, null);
+      safeCall(UIV, "setAnimationDuration:", UI.eqFallbackAnimDuration);
+      if (canCall(UIV, "setAnimationBeginsFromCurrentState:")) {
+        safeCall(UIV, "setAnimationBeginsFromCurrentState:", true);
+      }
+      if (canCall(UIV, "setAnimationCurve:")) {
+        safeCall(UIV, "setAnimationCurve:", 0); // UIViewAnimationCurveEaseInOut
+      }
+    }
+    for (let i = 0; i < eqBars.length; i++) {
+      const bar = eqBars[i];
+      if (!bar) continue;
+      const spec = UI.eqBarsSpec[i] || UI.eqBarsSpec[0];
+      // Full round-trip period = spec.duration * 2 (1.36s .. 2.30s)
+      const wave = 0.5 + 0.5 * Math.sin(((t + spec.timeOffset) / (spec.duration * 2)) * Math.PI * 2);
+      const scale = spec.minScale + wave * (spec.maxScale - spec.minScale);
+      const h = Number((UI.eqBaseHeight * scale).toFixed(2));
+      safeCall(bar, "setTransform:", [1, 0, 0, 1, 0, 0]);
+      safeCall(bar, "setBounds:", [0, 0, UI.eqBarWidth, h]);
+    }
+    if (eqContainer) safeCall(eqContainer, "setAlpha:", UI.eqAlphaPlaying);
+    if (canUIAnim) safeCall(UIV, "commitAnimations");
+  });
+}
+
+function applyBarBasicAnimation(bar, spec, barIndex) {
   const layer = safeCall(bar, "layer");
-  if (!layer || !canCall(layer, "addAnimation:forKey:")) return { mode: "", duration: 0 };
+  if (!layer || !canCall(layer, "addAnimation:forKey:")) return { ok: false, actualDur: NaN, durMismatch: false };
 
-  const seedJitter = (((eqTrackSeed || 0) >>> (barIndex * 3)) % 25) / 100; // subtle 0..0.24s offset variation
-  const kfDuration = spec.duration;
-  const kfOffset = Number(((spec.timeOffset + seedJitter) % kfDuration).toFixed(2));
-
-  // Primary: Calm 4-5 keyframe CAKeyframeAnimation on transform.scale.y (2.0..2.9s smooth wave)
-  const keyframeOk = safe("eqKeyframe", () => {
-    const CAKeyframe = safeClass("CAKeyframeAnimation");
-    if (!CAKeyframe || !canCall(CAKeyframe, "animationWithKeyPath:")) return false;
-    const anim = safeCall(CAKeyframe, "animationWithKeyPath:", "transform.scale.y");
-    if (!anim) return false;
-
-    const nsVals = makeNSNumberArray(spec.values);
-    const nsTimes = makeNSNumberArray(spec.times);
-    if (!nsVals || !nsTimes) return false;
-
-    safeCall(anim, "setValues:", nsVals);
-    safeCall(anim, "setKeyTimes:", nsTimes);
-    safeCall(anim, "setDuration:", kfDuration);
-    safeCall(anim, "setRepeatCount:", 1e20);
-    safeCall(anim, "setRemovedOnCompletion:", false);
-    safeCall(anim, "setTimeOffset:", kfOffset);
-    safeCall(anim, "setCalculationMode:", "linear");
-
-    const CAMTF = safeClass("CAMediaTimingFunction");
-    if (CAMTF) {
-      const ease = safeCall(CAMTF, "functionWithName:", "easeInEaseOut");
-      if (ease) safeCall(anim, "setTimingFunction:", ease);
-    }
-
-    safeCall(layer, "removeAnimationForKey:", EQ_ANIM_KEY);
-    safeCall(layer, "addAnimation:forKey:", anim, EQ_ANIM_KEY);
-
-    if (canCall(layer, "animationForKey:")) {
-      return !!safeCall(layer, "animationForKey:", EQ_ANIM_KEY);
-    }
-    return true;
-  }, false);
-
-  if (keyframeOk) return { mode: "keyframe", duration: kfDuration };
-
-  // Fallback: Calm CABasicAnimation on transform.scale.y (1.15..1.70s half-cycle, autoreverses, restrained band range)
-  const basicDur = spec.basicDuration;
-  const basicOffset = Number(((spec.timeOffset + seedJitter) % (basicDur * 2)).toFixed(2));
-  const basicOk = safe("eqBasicFallback", () => {
+  return safe("eqBasic", () => {
     const CABasic = safeClass("CABasicAnimation");
-    if (!CABasic || !canCall(CABasic, "animationWithKeyPath:")) return false;
+    if (!CABasic || !canCall(CABasic, "animationWithKeyPath:")) return { ok: false, actualDur: NaN, durMismatch: false };
     const anim = safeCall(CABasic, "animationWithKeyPath:", "transform.scale.y");
-    if (!anim) return false;
+    if (!anim) return { ok: false, actualDur: NaN, durMismatch: false };
+
+    const seedJitter = (((eqTrackSeed || 0) >>> (barIndex * 3)) % 20) / 100;
+    const targetDur = spec.duration;
+    const offset = Number(((spec.timeOffset + seedJitter) % (targetDur * 2)).toFixed(2));
 
     safeCall(anim, "setFromValue:", makeNSNumber(spec.minScale));
     safeCall(anim, "setToValue:", makeNSNumber(spec.maxScale));
-    safeCall(anim, "setDuration:", basicDur);
+    safeCall(anim, "setDuration:", targetDur);
     safeCall(anim, "setAutoreverses:", true);
-    safeCall(anim, "setRepeatCount:", 1e20);
+    safeCall(anim, "setRepeatCount:", 1e9);
     safeCall(anim, "setRemovedOnCompletion:", false);
-    safeCall(anim, "setTimeOffset:", basicOffset);
+    safeCall(anim, "setTimeOffset:", offset);
+
+    // Read back actual duration immediately after setDuration: to catch 0.25s bridge mismatch!
+    const actualDur = canCall(anim, "duration") ? toSafeNumber(safeCall(anim, "duration"), NaN) : targetDur;
+    const durMismatch = !Number.isFinite(actualDur) || Math.abs(actualDur - targetDur) > 0.08;
+    if (durMismatch) {
+      return { ok: false, actualDur, durMismatch: true };
+    }
 
     const CAMTF = safeClass("CAMediaTimingFunction");
     if (CAMTF) {
@@ -2885,10 +2528,9 @@ function applyBarGPUAnimation(bar, spec, barIndex) {
 
     safeCall(layer, "removeAnimationForKey:", EQ_ANIM_KEY);
     safeCall(layer, "addAnimation:forKey:", anim, EQ_ANIM_KEY);
-    return true;
-  }, false);
-
-  return basicOk ? { mode: "basic", duration: basicDur } : { mode: "", duration: 0 };
+    const attached = canCall(layer, "animationForKey:") ? !!safeCall(layer, "animationForKey:", EQ_ANIM_KEY) : true;
+    return { ok: attached, actualDur, durMismatch: false };
+  }, { ok: false, actualDur: NaN, durMismatch: false });
 }
 
 function syncEqualizerState(shouldAnimate) {
@@ -2899,38 +2541,53 @@ function syncEqualizerState(shouldAnimate) {
   if (want === isWaveformAnimating) return;
 
   if (want) {
-    let keyframeCount = 0;
-    let basicCount = 0;
-    const durs = [];
+    stopEqFallbackTimer();
+    let okCount = 0;
+    let sawDurMismatch = false;
+    const actualDurs = [];
+
     safe("eqStart", () => {
       setEqBarsScale(UI.eqPlayingRestScaleY, UI.eqAlphaPlaying, false);
       for (let i = 0; i < eqBars.length; i++) {
         const bar = eqBars[i];
         const spec = UI.eqBarsSpec[i] || UI.eqBarsSpec[0];
-        const res = bar ? applyBarGPUAnimation(bar, spec, i) : { mode: "", duration: 0 };
-        if (res.mode === "keyframe") { keyframeCount++; durs.push(res.duration.toFixed(2) + "s"); }
-        else if (res.mode === "basic") { basicCount++; durs.push(res.duration.toFixed(2) + "s"); }
+        const res = bar ? applyBarBasicAnimation(bar, spec, i) : { ok: false, actualDur: NaN, durMismatch: false };
+        if (res.durMismatch) sawDurMismatch = true;
+        if (res.ok) okCount++;
+        actualDurs.push(Number.isFinite(res.actualDur) ? (res.actualDur.toFixed(2) + "s") : "NaN");
       }
       if (eqContainer) safeCall(eqContainer, "setAlpha:", UI.eqAlphaPlaying);
     });
+
     isWaveformAnimating = true;
-    const total = keyframeCount + basicCount;
-    if (total > 0) {
-      const label = keyframeCount === total ? "CAKeyframeAnimation"
-        : (basicCount === total ? "CABasicAnimation" : ("mixed(" + keyframeCount + "kf/" + basicCount + "basic)"));
-      log("Equalizer active: " + label + " (" + total + "/" + eqBars.length + " bars, durations=[" + durs.join(",") + "])");
+
+    if (!sawDurMismatch && okCount === eqBars.length) {
+      log("Equalizer active: CABasicAnimation (actualDur=[" + actualDurs.join(",") + "])");
     } else {
-      log("WARN: CoreAnimation equalizer unavailable; using static 6-bar fallback");
+      // Remove any mismatched CA animations and switch cleanly to calm 0.38s UIView timer
+      safe("eqClearForFallback", () => {
+        for (const bar of eqBars) {
+          if (!bar) continue;
+          const layer = safeCall(bar, "layer");
+          if (layer) safeCall(layer, "removeAnimationForKey:", EQ_ANIM_KEY);
+        }
+      });
+      eqFallbackPhaseStep = 0;
+      stepEqFallbackTimer();
+      eqFallbackTimerStop = every(UI.eqFallbackInterval, () => stepEqFallbackTimer());
+      log("Equalizer active: UIViewTimer fallback (interval=" + UI.eqFallbackInterval + "s, animDur=" +
+        UI.eqFallbackAnimDuration + "s, reason=" + (sawDurMismatch ? "caDurMismatch:" + actualDurs.join(",") : "caUnavailable") + ")");
     }
   } else {
     isWaveformAnimating = false;
+    stopEqFallbackTimer();
     safe("eqStop", () => {
       for (const bar of eqBars) {
         if (!bar) continue;
         const layer = safeCall(bar, "layer");
         if (layer) safeCall(layer, "removeAnimationForKey:", EQ_ANIM_KEY);
       }
-      // Smoothly collapse to ~3pt resting dots (scale.y = 0.18) when paused/hidden
+      // Smoothly collapse to 3.0pt resting dots (scale.y = 0.20) when paused/hidden
       setEqBarsScale(UI.eqPausedScaleY, UI.eqAlphaPaused, true);
     });
   }
@@ -3181,6 +2838,7 @@ function setViewGeometrySafe(view, rect) {
 }
 
 function layoutCardSubviews(w, h) {
+  lastCardHeight = h;
   const padX = UI.padX;
   const delta = h - UI.defaultHeight;
   const topY = Math.max(12, Math.round(UI.padTop + delta * 0.18));
@@ -3758,6 +3416,8 @@ function detach(reason) {
     eqContainer = null;
     eqBars = [];
     isWaveformAnimating = false;
+    stopEqFallbackTimer();
+    eqFallbackPhaseStep = 0;
     eqAppliedTrackKey = "";
     elapsedLabel = null;
     remainingLabel = null;
@@ -3773,6 +3433,7 @@ function detach(reason) {
     toggleButton = null;
     nextButton = null;
     lastParentBounds = null;
+    lastCardHeight = UI.defaultHeight;
     lastRenderedTitle = null;
     lastRenderedArtist = null;
     lastRenderedArtworkKey = "";
@@ -3784,17 +3445,12 @@ function detach(reason) {
     lastPageHookMs = 0;
     isHomeDragging = false;
     homeDragToken++;
-    predictiveShowUntilMs = 0;
-    dismissingOverlayUntilMs.today = 0;
-    dismissingOverlayUntilMs.library = 0;
-    dismissingOverlayUntilMs.spotlight = 0;
-    dismissingOverlayUntilMs.folder = 0;
+    predictiveLockUntilMs = 0;
+    dismissingSpotlightUntilMs = 0;
+    dismissingLibraryUntilMs = 0;
+    spotlightOverlayActive = false;
     pausedSinceMs = 0;
     autoHideTimerToken++;
-    overlayFlags.today = false;
-    overlayFlags.library = false;
-    overlayFlags.spotlight = false;
-    overlayFlags.folder = false;
     if (reason) log("Detached (" + reason + ")");
   });
 }
