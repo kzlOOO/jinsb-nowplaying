@@ -1,0 +1,54 @@
+{
+  "id": "com.kzlooo.homenowplaying",
+  "name": "HomeNowPlaying",
+  "version": "0.1.0",
+  "author": "kzlOOO",
+  "section": "Home Screen",
+  "description": "Displays a Now Playing-style rounded translucent blur card in the bottom dock area of the Home Screen (Step 1 prototype).",
+  "prefs": [
+    {
+      "key": "cardHeight",
+      "title": "Card height (pt)",
+      "kind": "slider",
+      "default": 92,
+      "min": 64,
+      "max": 180,
+      "step": 2
+    },
+    {
+      "key": "bottomOffset",
+      "title": "Bottom offset (pt)",
+      "kind": "slider",
+      "default": 20,
+      "min": 0,
+      "max": 100,
+      "step": 2
+    },
+    {
+      "key": "sideInset",
+      "title": "Side margin (pt)",
+      "kind": "slider",
+      "default": 16,
+      "min": 8,
+      "max": 48,
+      "step": 2
+    },
+    {
+      "key": "blurStyle",
+      "title": "Blur style",
+      "kind": "choice",
+      "default": "Dark Thin",
+      "options": [
+        "Dark Thin",
+        "Dark Ultra Thin",
+        "System Material",
+        "Light Thin"
+      ]
+    },
+    {
+      "key": "note1",
+      "title": "Step 1 prototype: displays a rounded blur card with dummy text in the Home Screen dock area.",
+      "kind": "note"
+    }
+  ]
+}

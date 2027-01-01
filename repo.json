@@ -1,0 +1,16 @@
+{
+  "name": "HomeNowPlaying",
+  "description": "Now Playing-style Home Screen dock widget tweaks for jinsb.",
+  "packages": [
+    {
+      "id": "com.kzlooo.homenowplaying",
+      "name": "HomeNowPlaying",
+      "version": "0.1.0",
+      "author": "kzlOOO",
+      "description": "Displays a Now Playing-style rounded translucent blur card in the bottom dock area of the Home Screen (Step 1 prototype).",
+      "section": "Home Screen",
+      "file": "packages/com.kzlooo.homenowplaying-0.1.0.json",
+      "sha256": "c52f017f0e94bfd55d59b4467e288fbd885c3f827248a6cd7c7a02a3d5d53de7"
+    }
+  ]
+}
