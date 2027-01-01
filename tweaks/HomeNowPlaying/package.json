@@ -1,18 +1,18 @@
 {
   "id": "com.kzlooo.homenowplaying",
   "name": "HomeNowPlaying",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "kzlOOO",
   "section": "Home Screen",
-  "description": "Displays a Now Playing-style rounded translucent blur card in the bottom dock area of the Home Screen (Step 1 prototype).",
+  "description": "Displays a Now Playing card with artwork, track info, progress bar, and playback controls in the Home Screen dock area.",
   "prefs": [
     {
       "key": "cardHeight",
       "title": "Card height (pt)",
       "kind": "slider",
-      "default": 92,
-      "min": 64,
-      "max": 180,
+      "default": 152,
+      "min": 124,
+      "max": 200,
       "step": 2
     },
     {
@@ -47,7 +47,7 @@
     },
     {
       "key": "note1",
-      "title": "Step 1 prototype: displays a rounded blur card with dummy text in the Home Screen dock area.",
+      "title": "Step 2: Displays live Now Playing info via SBMediaController / MediaRemote with playback controls.",
       "kind": "note"
     }
   ]

@@ -81,6 +81,10 @@ def collect_packages() -> list[tuple[dict, str, str | None]]:
 def main() -> None:
     packages = collect_packages()
     os.makedirs(PACKAGES_DIR, exist_ok=True)
+    # Remove stale package payloads from older versions
+    for old_name in os.listdir(PACKAGES_DIR):
+        if old_name.endswith(".json"):
+            os.remove(os.path.join(PACKAGES_DIR, old_name))
 
     # 1. Build inline source.json (identical schema to jinsb default_source.json)
     inline_repo = {
