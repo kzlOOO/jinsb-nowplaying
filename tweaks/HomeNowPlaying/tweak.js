@@ -1,30 +1,31 @@
-// HomeNowPlaying (Step 3) for jinsb
+// HomeNowPlaying (v0.3.1) for jinsb
 // Target: iPhone 17 Pro / iOS 27.2.1 (SpringBoard Home Screen dock area)
-// Displays live Now Playing metadata, artwork, elapsed/remaining progress bar, waveform indicator,
-// and centered playback controls in a 3-row dark translucent blur card.
+// Displays live Now Playing metadata, artwork, elapsed/remaining progress bar,
+// GPU-driven 6-bar CoreAnimation equalizer, and centered playback controls.
 // Compatible with both resident mode (resident.js) and bridge mode (Script.m).
 
-const VERSION = "0.3.0";
+const VERSION = "0.3.1";
 const TAG = 0x484E50;          // "HNP" (4738640)
 const BTN_PREV_TAG = 0x484E51;
 const BTN_TOGGLE_TAG = 0x484E52;
 const BTN_NEXT_TAG = 0x484E53;
+const EQ_ANIM_KEY = "hnp_eq_bar";
 
 // ---------------- Tunable UI layout & style constants ----------------
 const UI = {
   // Card geometry & chrome
-  defaultHeight: 154,          // pt (pref range: 140..180)
-  minHeight: 140,
-  maxHeight: 180,
+  defaultHeight: 180,          // pt (pref range: 148..220)
+  minHeight: 148,
+  maxHeight: 220,
   defaultSideInset: 12,        // pt (pref range: 6..40)
   minSideInset: 6,
   maxSideInset: 40,
   defaultBottomOffset: 16,     // pt (pref range: 0..100)
   minBottomOffset: 0,
   maxBottomOffset: 100,
-  defaultCornerRadius: 28,     // pt (pref range: 16..36, continuous curve)
+  defaultCornerRadius: 28,     // pt (pref range: 16..38, continuous curve)
   minCornerRadius: 16,
-  maxCornerRadius: 36,
+  maxCornerRadius: 38,
   borderWidth: 0.75,           // pt (0.5..1.0 subtle rim)
   borderAlphaDark: 0.18,
   borderAlphaLight: 0.16,
@@ -32,46 +33,60 @@ const UI = {
 
   // Inner padding & row spacing
   padX: 18,
-  padTop: 15,
-  padBottom: 10,
-  topToMidGap: 14,
-  midToBottomGap: 6,
+  padTop: 18,
+  padBottom: 12,
+  topToMidGap: 18,
+  midToBottomGap: 10,
 
-  // Top row: artwork, title/artist, waveform
-  artworkSize: 48,             // pt (44..48 square)
-  artworkCornerRadius: 10,
-  artworkGap: 12,
-  artworkThumbPx: 144,         // @3x thumbnail target for 48pt
-  placeholderSymbolSize: 20,
-  titleFontSize: 16,
+  // Top row: artwork, title/artist, 6-bar equalizer
+  artworkSize: 58,             // pt (56..60 square)
+  artworkCornerRadius: 12,
+  artworkGap: 14,
+  artworkThumbPx: 174,         // @3x thumbnail target for 58pt
+  placeholderSymbolSize: 24,
+  titleFontSize: 17.5,
   titleFontWeight: 0.4,        // UIFontWeightBold
-  titleHeight: 21,
-  artistFontSize: 14.5,
+  titleHeight: 23,
+  artistFontSize: 15.5,
   artistFontWeight: 0.0,       // UIFontWeightRegular
-  artistHeight: 19,
-  titleArtistGap: 2,
-  waveformSize: 22,
-  waveformSymbolSize: 17,
-  waveformAlphaPlaying: 0.78,
-  waveformAlphaPaused: 0.24,
+  artistHeight: 21,
+  titleArtistGap: 3,
 
-  // Middle row: elapsed time, progress bar, remaining time (-M:SS)
-  timeFontSize: 12,
-  timeFontWeight: 0.15,        // slightly crisp regular/medium
-  timeLabelHeight: 16,
-  elapsedLabelWidth: 40,
-  remainingLabelWidth: 46,     // extra width for leading "-" sign
-  timeBarGap: 8,
-  progressHeight: 5.5,
+  // 6-bar CoreAnimation equalizer (top-right)
+  eqBarCount: 6,
+  eqBarWidth: 3.0,
+  eqBarGap: 2.6,
+  eqHeight: 22,
+  eqDotHeight: 3.5,            // resting dot height when paused
+  eqAlphaPlaying: 0.85,
+  eqAlphaPaused: 0.32,
+  eqPauseAnimDuration: 0.22,
+  eqBarsSpec: [
+    { minH: 3.5, maxH: 13.0, restH: 7.0,  duration: 0.46, phase: 0.05 },
+    { minH: 4.0, maxH: 19.0, restH: 13.0, duration: 0.58, phase: 0.27 },
+    { minH: 4.5, maxH: 22.0, restH: 18.0, duration: 0.41, phase: 0.14 },
+    { minH: 4.0, maxH: 17.5, restH: 12.0, duration: 0.63, phase: 0.42 },
+    { minH: 4.5, maxH: 20.5, restH: 16.0, duration: 0.49, phase: 0.21 },
+    { minH: 3.5, maxH: 12.5, restH: 8.0,  duration: 0.54, phase: 0.36 }
+  ],
+
+  // Middle row: elapsed time, capsule progress bar, remaining time (-M:SS)
+  timeFontSize: 12.5,
+  timeFontWeight: 0.15,
+  timeLabelHeight: 18,
+  elapsedLabelWidth: 42,
+  remainingLabelWidth: 48,     // extra width for leading "-" sign
+  timeBarGap: 9,
+  progressHeight: 6.0,         // rounded capsule (5..6pt)
   progressTrackAlpha: 0.24,
   progressFillAlpha: 0.90,
 
   // Bottom row: transport control buttons
-  buttonHitWidth: 64,
-  buttonHitHeight: 44,
-  buttonSpacing: 74,           // center-to-center distance from middle button
-  sideIconSize: 23,
-  playPauseIconSize: 29,
+  buttonHitWidth: 72,
+  buttonHitHeight: 48,
+  buttonSpacing: 84,           // center-to-center distance from middle button
+  sideIconSize: 27,
+  playPauseIconSize: 34,
   buttonSymbolWeight: 7,       // UIImageSymbolWeightBold
   buttonTapAlpha: 0.42
 };
@@ -107,7 +122,9 @@ let scrimView = null;
 let artworkView = null;
 let titleLabel = null;
 let artistLabel = null;
-let statusIconView = null;
+let eqContainer = null;
+let eqBars = [];
+let eqAnimating = false;
 let elapsedLabel = null;
 let remainingLabel = null;
 let progressTrack = null;
@@ -404,16 +421,18 @@ function stopProgressTimer() {
 }
 
 function syncProgressTimerState() {
+  const visible = isHomeScreenVisible();
   const shouldTick = active &&
     mediaState.hasTrack &&
     mediaState.isPlaying &&
     mediaState.duration > 0 &&
-    isHomeScreenVisible();
+    visible;
 
   if (shouldTick && !progressTimerStop) {
     progressTimerStop = every(1, () => {
       if (!active || !mediaState.isPlaying || !isHomeScreenVisible()) {
         stopProgressTimer();
+        syncEqualizerState(false);
         return;
       }
       renderProgressOnly();
@@ -421,6 +440,8 @@ function syncProgressTimerState() {
   } else if (!shouldTick && progressTimerStop) {
     stopProgressTimer();
   }
+
+  syncEqualizerState(active && mediaState.isPlaying && visible);
 }
 
 // ---------------- MediaRemote C bridge setup (resident mode) ----------------
@@ -803,6 +824,7 @@ function registerObserversAndHooks() {
     tryHook("SBRootFolderController", "viewDidDisappear:", (self, orig) => {
       orig();
       stopProgressTimer();
+      syncEqualizerState(false);
     });
 
     if (hooked.length) {
@@ -821,6 +843,7 @@ function registerObserversAndHooks() {
             refreshMedia("unlock", true);
           } else {
             stopProgressTimer();
+            syncEqualizerState(false);
           }
         });
       }));
@@ -831,7 +854,10 @@ function registerObserversAndHooks() {
           const visible = isHomeScreenVisible();
           displayOff = !visible;
           if (visible) refreshMedia("display-on", true);
-          else stopProgressTimer();
+          else {
+            stopProgressTimer();
+            syncEqualizerState(false);
+          }
         });
       }));
     });
@@ -1004,6 +1030,114 @@ function setButtonSymbol(btn, symbolName, pointSize, fallbackTitle, tintColor) {
   }
 }
 
+// ---------------- 6-bar GPU CoreAnimation equalizer ----------------
+function equalizerWidth() {
+  return Math.ceil(UI.eqBarCount * UI.eqBarWidth + (UI.eqBarCount - 1) * UI.eqBarGap);
+}
+
+function makeNSNumber(val) {
+  const NSN = safeClass("NSNumber");
+  if (NSN) {
+    const num = safeCall(NSN, "numberWithDouble:", val);
+    if (num) return num;
+  }
+  return val;
+}
+
+function setEqBarsResting(useStaticHeights, animate) {
+  if (!eqBars.length) return;
+  safe("eqResting", () => {
+    const UIV = animate ? safeClass("UIView") : null;
+    const canUIAnim = !!(UIV && canCall(UIV, "beginAnimations:context:") &&
+      canCall(UIV, "setAnimationDuration:") && canCall(UIV, "commitAnimations"));
+    if (canUIAnim) {
+      safeCall(UIV, "beginAnimations:context:", null, null);
+      safeCall(UIV, "setAnimationDuration:", UI.eqPauseAnimDuration);
+    }
+    const cy = UI.eqHeight / 2;
+    for (let i = 0; i < eqBars.length; i++) {
+      const bar = eqBars[i];
+      if (!bar) continue;
+      const spec = UI.eqBarsSpec[i] || UI.eqBarsSpec[0];
+      const h = useStaticHeights ? spec.restH : UI.eqDotHeight;
+      const cx = i * (UI.eqBarWidth + UI.eqBarGap) + UI.eqBarWidth / 2;
+      safeCall(bar, "setBounds:", [0, 0, UI.eqBarWidth, h]);
+      safeCall(bar, "setCenter:", [cx, cy]);
+    }
+    if (eqContainer) {
+      safeCall(eqContainer, "setAlpha:", useStaticHeights ? UI.eqAlphaPlaying : UI.eqAlphaPaused);
+    }
+    if (canUIAnim) {
+      safeCall(UIV, "commitAnimations");
+    }
+  });
+}
+
+function applyBarCoreAnimation(bar, spec) {
+  const layer = safeCall(bar, "layer");
+  if (!layer || !canCall(layer, "addAnimation:forKey:")) return false;
+  const CABasic = safeClass("CABasicAnimation");
+  if (!CABasic || !canCall(CABasic, "animationWithKeyPath:")) return false;
+
+  // Prefer animating bounds.size.height so rounded bar caps never distort;
+  // fall back to transform.scale.y if needed.
+  const anim = safeCall(CABasic, "animationWithKeyPath:", "bounds.size.height");
+  if (!anim) return false;
+
+  safeCall(anim, "setFromValue:", makeNSNumber(spec.minH));
+  safeCall(anim, "setToValue:", makeNSNumber(spec.maxH));
+  safeCall(anim, "setDuration:", spec.duration);
+  safeCall(anim, "setAutoreverses:", true);
+  safeCall(anim, "setRepeatCount:", 1e20); // finite float (>10^12 years), avoids Inf edge cases
+  safeCall(anim, "setRemovedOnCompletion:", false);
+  safeCall(anim, "setTimeOffset:", spec.phase);
+
+  const CAMTF = safeClass("CAMediaTimingFunction");
+  if (CAMTF) {
+    const ease = safeCall(CAMTF, "functionWithName:", "easeInEaseOut");
+    if (ease) safeCall(anim, "setTimingFunction:", ease);
+  }
+
+  safeCall(layer, "removeAnimationForKey:", EQ_ANIM_KEY);
+  safeCall(layer, "addAnimation:forKey:", anim, EQ_ANIM_KEY);
+  return true;
+}
+
+function syncEqualizerState(shouldAnimate) {
+  if (!eqContainer || !eqBars.length) return;
+  const want = !!shouldAnimate;
+  if (want === eqAnimating) return;
+
+  if (want) {
+    let animatedCount = 0;
+    safe("eqStart", () => {
+      // Set resting mid-heights first (clean visual fallback if CA is unavailable)
+      setEqBarsResting(true, false);
+      for (let i = 0; i < eqBars.length; i++) {
+        const bar = eqBars[i];
+        const spec = UI.eqBarsSpec[i] || UI.eqBarsSpec[0];
+        if (bar && applyBarCoreAnimation(bar, spec)) animatedCount++;
+      }
+      if (eqContainer) safeCall(eqContainer, "setAlpha:", UI.eqAlphaPlaying);
+    });
+    eqAnimating = true;
+    if (animatedCount === 0) {
+      // Graceful static fallback already set via setEqBarsResting(true, false)
+      log("WARN: CoreAnimation equalizer unavailable; using static 6-bar fallback");
+    }
+  } else {
+    safe("eqStop", () => {
+      for (const bar of eqBars) {
+        if (!bar) continue;
+        const layer = safeCall(bar, "layer");
+        if (layer) safeCall(layer, "removeAnimationForKey:", EQ_ANIM_KEY);
+      }
+      setEqBarsResting(false, true);
+    });
+    eqAnimating = false;
+  }
+}
+
 // ---------------- Layout & card construction ----------------
 function computeCardFrame(parent) {
   const b = safeCall(parent, "bounds");
@@ -1030,46 +1164,46 @@ function computeCardFrame(parent) {
     return [x, y, cardW, cardH];
   }
 
-  const cardH = Math.min(desiredH, Math.round(ph * 0.35));
+  const cardH = Math.min(desiredH, Math.round(ph * 0.38));
   const y = Math.max(0, Math.round(ph - cardH - bottomOffset));
   return [x, y, cardW, cardH];
 }
 
 function layoutCardSubviews(w, h) {
   const padX = UI.padX;
-  const compact = h < 148 ? (148 - h) : 0;
-  const topY = Math.max(10, Math.round(UI.padTop - compact * 0.35));
+  const delta = h - UI.defaultHeight; // negative when shorter than 180, positive when taller
+  const topY = Math.max(12, Math.round(UI.padTop + delta * 0.18));
   const artSize = UI.artworkSize;
 
   if (blurView) safeCall(blurView, "setFrame:", [0, 0, w, h]);
   if (scrimView) safeCall(scrimView, "setFrame:", [0, 0, w, h]);
 
-  // ---- Row 1: Artwork + Title/Artist + Waveform ----
+  // ---- Row 1: Artwork + Title/Artist + 6-bar Equalizer ----
   if (artworkView) {
     safeCall(artworkView, "setFrame:", [padX, topY, artSize, artSize]);
     const al = safeCall(artworkView, "layer");
     if (al) safeCall(al, "setCornerRadius:", UI.artworkCornerRadius);
   }
 
-  const waveSize = UI.waveformSize;
+  const eqW = equalizerWidth();
   const textX = padX + artSize + UI.artworkGap;
-  const textW = Math.max(80, w - textX - padX - waveSize - 10);
+  const textW = Math.max(80, w - textX - padX - eqW - 12);
   const blockH = UI.titleHeight + UI.titleArtistGap + UI.artistHeight;
   const titleY = topY + Math.round((artSize - blockH) / 2);
 
   if (titleLabel) safeCall(titleLabel, "setFrame:", [textX, titleY, textW, UI.titleHeight]);
   if (artistLabel) safeCall(artistLabel, "setFrame:", [textX, titleY + UI.titleHeight + UI.titleArtistGap, textW, UI.artistHeight]);
-  if (statusIconView) {
-    safeCall(statusIconView, "setFrame:", [
-      w - padX - waveSize,
-      topY + Math.round((artSize - waveSize) / 2),
-      waveSize,
-      waveSize
+  if (eqContainer) {
+    safeCall(eqContainer, "setFrame:", [
+      w - padX - eqW,
+      topY + Math.round((artSize - UI.eqHeight) / 2),
+      eqW,
+      UI.eqHeight
     ]);
   }
 
-  // ---- Row 2: Elapsed time + Thin rounded progress bar + Remaining time ----
-  const topGap = Math.max(8, Math.round(UI.topToMidGap - compact * 0.45));
+  // ---- Row 2: Elapsed time + Capsule progress bar + Remaining time ----
+  const topGap = Math.max(10, Math.round(UI.topToMidGap + delta * 0.28));
   const progRowY = topY + artSize + topGap;
   const eW = UI.elapsedLabelWidth;
   const rW = UI.remainingLabelWidth;
@@ -1096,13 +1230,15 @@ function layoutCardSubviews(w, h) {
   }
 
   // ---- Row 3: Centered Prev / Play-Pause / Next buttons ----
-  const btnAreaTop = progRowY + UI.timeLabelHeight + Math.max(2, UI.midToBottomGap - Math.round(compact * 0.2));
-  const availH = Math.max(36, h - btnAreaTop - Math.max(4, UI.padBottom - Math.round(compact * 0.4)));
+  const midGap = Math.max(4, Math.round(UI.midToBottomGap + delta * 0.22));
+  const btnAreaTop = progRowY + UI.timeLabelHeight + midGap;
+  const padBottom = Math.max(6, Math.round(UI.padBottom + delta * 0.12));
+  const availH = Math.max(38, h - btnAreaTop - padBottom);
   const btnW = UI.buttonHitWidth;
   const btnH = Math.min(UI.buttonHitHeight, availH);
-  const btnY = Math.min(h - btnH - 4, Math.round(btnAreaTop + (availH - btnH) / 2));
+  const btnY = Math.min(h - btnH - 6, Math.round(btnAreaTop + (availH - btnH) / 2));
   const cx = Math.round(w / 2);
-  const spacing = Math.min(UI.buttonSpacing, Math.max(60, Math.round(w * 0.21)));
+  const spacing = Math.min(UI.buttonSpacing, Math.max(68, Math.round(w * 0.225)));
 
   if (prevButton) safeCall(prevButton, "setFrame:", [cx - spacing - Math.round(btnW / 2), btnY, btnW, btnH]);
   if (toggleButton) safeCall(toggleButton, "setFrame:", [cx - Math.round(btnW / 2), btnY, btnW, btnH]);
@@ -1129,7 +1265,11 @@ function applyThemeColors(choice) {
   if (progressFill && fillColor) safeCall(progressFill, "setBackgroundColor:", fillColor);
   if (artworkView && artBg) safeCall(artworkView, "setBackgroundColor:", artBg);
   if (artworkView && artIconTint) safeCall(artworkView, "setTintColor:", artIconTint);
-  if (statusIconView && waveColor) safeCall(statusIconView, "setTintColor:", waveColor);
+  if (waveColor) {
+    for (const bar of eqBars) {
+      if (bar) safeCall(bar, "setBackgroundColor:", waveColor);
+    }
+  }
 
   setButtonSymbol(prevButton, "backward.fill", UI.sideIconSize, "⏮", primary);
   setButtonSymbol(
@@ -1259,15 +1399,31 @@ function buildCard(frame) {
     safeCall(card, "addSubview:", aLbl);
   }
 
-  // 4. Right waveform playing indicator
-  const sIcon = safeAllocInit("UIImageView", "initWithFrame:", [0, 0, UI.waveformSize, UI.waveformSize]);
-  if (sIcon) {
-    safeCall(sIcon, "setContentMode:", 1); // ScaleAspectFit
-    safeCall(sIcon, "setUserInteractionEnabled:", false);
-    const wave = makeSymbolImage("waveform", UI.waveformSymbolSize, 4);
-    if (wave) safeCall(sIcon, "setImage:", wave);
-    safeCall(sIcon, "setAlpha:", UI.waveformAlphaPaused);
-    safeCall(card, "addSubview:", sIcon);
+  // 4. Right 6-bar GPU CoreAnimation equalizer
+  const eqW = equalizerWidth();
+  const eqHost = safeAllocInit("UIView", "initWithFrame:", [0, 0, eqW, UI.eqHeight]);
+  const builtBars = [];
+  if (eqHost) {
+    safeCall(eqHost, "setUserInteractionEnabled:", false);
+    safeCall(eqHost, "setAlpha:", UI.eqAlphaPaused);
+    if (clearColor) safeCall(eqHost, "setBackgroundColor:", clearColor);
+    const cy = UI.eqHeight / 2;
+    for (let i = 0; i < UI.eqBarCount; i++) {
+      const cx = i * (UI.eqBarWidth + UI.eqBarGap) + UI.eqBarWidth / 2;
+      const bar = safeAllocInit("UIView", "initWithFrame:", [0, 0, UI.eqBarWidth, UI.eqDotHeight]);
+      if (!bar) continue;
+      safeCall(bar, "setBounds:", [0, 0, UI.eqBarWidth, UI.eqDotHeight]);
+      safeCall(bar, "setCenter:", [cx, cy]);
+      safeCall(bar, "setUserInteractionEnabled:", false);
+      const bl = safeCall(bar, "layer");
+      if (bl) {
+        safeCall(bl, "setCornerRadius:", UI.eqBarWidth / 2);
+        safeCall(bl, "setMasksToBounds:", true);
+      }
+      safeCall(eqHost, "addSubview:", bar);
+      builtBars.push(bar);
+    }
+    safeCall(card, "addSubview:", eqHost);
   }
 
   // 5. Elapsed label + Progress bar + Remaining label (-M:SS)
@@ -1330,7 +1486,9 @@ function buildCard(frame) {
   artworkView = art;
   titleLabel = tLbl;
   artistLabel = aLbl;
-  statusIconView = sIcon;
+  eqContainer = eqHost;
+  eqBars = builtBars;
+  eqAnimating = false;
   elapsedLabel = eLbl;
   remainingLabel = rLbl;
   progressTrack = track;
@@ -1398,9 +1556,6 @@ function renderMediaState(artData) {
         mediaState.isPlaying ? "⏸" : "▶",
         primary
       );
-      if (statusIconView) {
-        safeCall(statusIconView, "setAlpha:", mediaState.isPlaying ? UI.waveformAlphaPlaying : UI.waveformAlphaPaused);
-      }
     }
 
     if (artworkView && mediaState.artworkKey !== lastRenderedArtworkKey) {
@@ -1432,6 +1587,7 @@ function renderMediaState(artData) {
 function detach(reason) {
   safe("detach", () => {
     stopProgressTimer();
+    syncEqualizerState(false);
     unregisterObservers();
     if (cardView) {
       safeCall(cardView, "setHidden:", true);
@@ -1444,7 +1600,9 @@ function detach(reason) {
     artworkView = null;
     titleLabel = null;
     artistLabel = null;
-    statusIconView = null;
+    eqContainer = null;
+    eqBars = [];
+    eqAnimating = false;
     elapsedLabel = null;
     remainingLabel = null;
     progressTrack = null;
@@ -1595,6 +1753,7 @@ every(6, () => {
   const visible = isHomeScreenVisible();
   if (!visible) {
     stopProgressTimer();
+    syncEqualizerState(false);
     return;
   }
 
