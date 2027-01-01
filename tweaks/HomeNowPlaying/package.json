@@ -1,10 +1,10 @@
 {
   "id": "com.kzlooo.homenowplaying",
   "name": "HomeNowPlaying",
-  "version": "0.4.10",
+  "version": "0.4.11",
   "author": "kzlOOO",
   "section": "Home Screen",
-  "description": "Ultra-clear iOS 27 Liquid Glass Now Playing card with flicker-free bottom slide, golden-ratio 6-bar equalizer (24pt/21pt BPM 110-130), interactive seek bar, and multi-API track skip.",
+  "description": "Ultra-clear iOS 27 Liquid Glass Now Playing card with Dynamic Island waveform mirroring, asymmetric musical 6-bar equalizer with artwork accent colors, interactive seek bar, and multi-API track skip.",
   "prefs": [
     {
       "key": "cardHeight",
@@ -66,8 +66,29 @@
       ]
     },
     {
+      "key": "waveformStyle",
+      "title": "Waveform style",
+      "kind": "choice",
+      "default": "Balanced",
+      "options": [
+        "Calm",
+        "Balanced",
+        "Dynamic"
+      ]
+    },
+    {
+      "key": "waveformColor",
+      "title": "Waveform color",
+      "kind": "choice",
+      "default": "Artwork",
+      "options": [
+        "Artwork",
+        "White"
+      ]
+    },
+    {
       "key": "note1",
-      "title": "v0.4.10: Golden-ratio 24pt/21pt 6-bar equalizer tuned to BPM 110-130 with actualDur readback, plus read-only MRUWaveform diagnostic probe.",
+      "title": "v0.4.11: Live Dynamic Island MRUWaveformView read-only mirroring, asymmetric attack/release CAKeyframeAnimation phrases, artwork accent color, and Waveform Style/Color prefs.",
       "kind": "note"
     }
   ]

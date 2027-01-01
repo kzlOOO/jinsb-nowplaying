@@ -1,16 +1,16 @@
-// HomeNowPlaying (v0.4.10) for jinsb
+// HomeNowPlaying (v0.4.11) for jinsb
 // Target: iPhone 17 Pro / iOS 27.2.1 (SpringBoard Home Screen Page 1 dock area)
 // Native iOS 27 Liquid Glass Now Playing card:
 //   - Attached directly to SBRootFolderView for guaranteed button & scrub bar hit-testing
 //   - Minimal single-source hooks (SBRootFolderView 4 scroll hooks + verified live properties only; zero hook conflicts)
 //   - Flicker-free bottom-edge slide (transform.translationY, alpha=1.0 always) + predictive Page 1 lock
 //   - Pure UIGlassEffect (zero duplicate custom rim/shadow) with MTMaterialView / UIBlurEffect fallbacks
-//   - Golden-ratio 6-bar equalizer (24pt host, 21pt max bars, BPM 110-130 coprime cycles, actualDur readback + timer fallback)
-//   - Read-only non-destructive probe for native MRUWaveform classes & existing views (zero alloc/init)
+//   - Expressive 6-bar equalizer: read-only Dynamic Island MRUWaveformView mirroring + asymmetric attack/release
+//     band-profiled CAKeyframeAnimation (2.4-3.3s seamless phrases, Calm/Balanced/Dynamic presets) + artwork accent color
 //   - Multi-tier track skip (SBMediaController / MediaRemote / MPMusicPlayerController) + interactive seek bar
 // Compatible with both resident mode (resident.js) and bridge mode (Script.m).
 
-const VERSION = "0.4.10";
+const VERSION = "0.4.11";
 const TAG = 0x484E50;          // "HNP" (4738640)
 const BTN_PREV_TAG = 0x484E51;
 const BTN_TOGGLE_TAG = 0x484E52;
@@ -79,34 +79,66 @@ const UI = {
   artistHeight: 19,
   titleArtistGap: 2.5,         // tight Apple typography spacing (2..3pt)
 
-  // Golden-ratio 6-bar Equalizer (24pt host, 21pt max bars, 2.5pt rounded capsules, ~3.4pt resting dots)
-  // Uses verified CABasicAnimation("transform.scale.y", autoreverses=true, 0.37..0.56s half-cycle -> 0.74..1.12s round-trip)
-  // tuned to BPM 110-130 feel with actual duration readback; auto-falls back to 0.26s UIView timer if CA duration mismatches.
+  // Expressive 6-bar Equalizer (24pt host, 21pt max bars, 2.5pt rounded capsules, ~3.4pt resting dots)
+  // Priority 1: Read-only live mirroring from an existing visible MRUWaveformView (Dynamic Island; ZERO alloc/init)
+  // Priority 2: Asymmetric attack/release band-profiled CAKeyframeAnimation (seamless start==end loops, 2.41..3.31s)
+  // Priority 3: Verified CABasicAnimation (0.37..0.56s) -> UIViewTimer (0.26s) if CA duration ever mismatches
   eqBarCount: 6,
   eqBarWidth: 2.5,
   eqBarGap: 2.2,
   eqHeight: 24,                // 24pt container height (clipsToBounds = false)
-  eqBaseHeight: 21,            // 20..21pt max bar height scaled symmetrically via anchorPoint (0.5, 0.5)
+  eqBaseHeight: 21,            // 21pt max bar height scaled symmetrically via anchorPoint (0.5, 0.5)
   eqPausedScaleY: 0.16,        // ~3.36pt resting dot when paused
   eqPlayingRestScaleY: 0.48,   // mid-height model transform while playing
-  eqAlphaPlaying: 0.78,        // lively translucent vibrancy presence
+  eqAlphaPlaying: 0.82,        // luminous vibrancy / artwork accent presence
   eqAlphaPaused: 0.24,
   eqPauseAnimDuration: 0.22,
+  eqMirrorInterval: 0.10,      // 10Hz lightweight read-only mirror when live Dynamic Island waveform exists
+  eqMirrorAnimDuration: 0.09,
   eqFallbackInterval: 0.26,    // 0.24..0.28s timer fallback if CA setDuration: mismatches
   eqFallbackAnimDuration: 0.24,
+  eqStylePresets: {
+    "Calm":     { ampScale: 0.76, durMult: 1.32 },
+    "Balanced": { ampScale: 1.00, durMult: 1.00 },
+    "Dynamic":  { ampScale: 1.12, durMult: 0.78 }
+  },
   eqBarsSpec: [
-    // Bar 0 (outer left): 0.20..0.62, 0.37s half-cycle (0.74s round-trip)
-    { minScale: 0.20, maxScale: 0.62, duration: 0.37, timeOffset: 0.00 },
-    // Bar 1 (mid left): 0.24..0.84, 0.52s half-cycle (1.04s round-trip)
-    { minScale: 0.24, maxScale: 0.84, duration: 0.52, timeOffset: 0.23 },
-    // Bar 2 (center left): 0.28..1.00, 0.41s half-cycle (0.82s round-trip)
-    { minScale: 0.28, maxScale: 1.00, duration: 0.41, timeOffset: 0.49 },
-    // Bar 3 (center right): 0.28..1.00, 0.47s half-cycle (0.94s round-trip)
-    { minScale: 0.28, maxScale: 1.00, duration: 0.47, timeOffset: 0.14 },
-    // Bar 4 (mid right): 0.24..0.84, 0.56s half-cycle (1.12s round-trip)
-    { minScale: 0.24, maxScale: 0.84, duration: 0.56, timeOffset: 0.38 },
-    // Bar 5 (outer right): 0.20..0.62, 0.39s half-cycle (0.78s round-trip)
-    { minScale: 0.20, maxScale: 0.62, duration: 0.39, timeOffset: 0.61 }
+    // Bar 0 (Bass): grounded heavy swell (0.20..0.65), fast attack dt=0.10 / slow release dt=0.24, 3.31s seamless loop
+    {
+      minScale: 0.20, maxScale: 0.65, kfDuration: 3.31, basicDuration: 0.37, timeOffset: 0.00,
+      values: [0.22, 0.65, 0.24, 0.50, 0.20, 0.58, 0.22],
+      times:  [0.00, 0.10, 0.34, 0.44, 0.68, 0.78, 1.00]
+    },
+    // Bar 1 (Kick): sharp attack punch (0.22..0.85), dt_attack=0.08 / dt_release=0.21, 2.71s seamless loop
+    {
+      minScale: 0.22, maxScale: 0.85, kfDuration: 2.71, basicDuration: 0.52, timeOffset: 0.43,
+      values: [0.24, 0.85, 0.26, 0.66, 0.22, 0.80, 0.28, 0.24],
+      times:  [0.00, 0.08, 0.29, 0.38, 0.60, 0.68, 0.89, 1.00]
+    },
+    // Bar 2 (Vocal / Lead L): widest expressive phrasing (0.25..1.00), strong peak + breath, 3.13s seamless loop
+    {
+      minScale: 0.25, maxScale: 1.00, kfDuration: 3.13, basicDuration: 0.41, timeOffset: 0.91,
+      values: [0.28, 1.00, 0.34, 0.76, 0.25, 0.94, 0.38, 0.64, 0.28],
+      times:  [0.00, 0.09, 0.28, 0.37, 0.57, 0.66, 0.83, 0.91, 1.00]
+    },
+    // Bar 3 (Vocal / Lead R): counter-phrased melody (0.25..1.00), 2.57s seamless loop
+    {
+      minScale: 0.25, maxScale: 1.00, kfDuration: 2.57, basicDuration: 0.47, timeOffset: 0.27,
+      values: [0.30, 0.78, 0.25, 1.00, 0.32, 0.70, 0.26, 0.88, 0.30],
+      times:  [0.00, 0.09, 0.29, 0.38, 0.58, 0.67, 0.82, 0.90, 1.00]
+    },
+    // Bar 4 (Mid-High): nimble melodic detail (0.22..0.82), 2.89s seamless loop
+    {
+      minScale: 0.22, maxScale: 0.82, kfDuration: 2.89, basicDuration: 0.56, timeOffset: 0.67,
+      values: [0.24, 0.82, 0.30, 0.62, 0.22, 0.76, 0.34, 0.54, 0.24],
+      times:  [0.00, 0.08, 0.26, 0.35, 0.54, 0.63, 0.80, 0.88, 1.00]
+    },
+    // Bar 5 (Hi-Hat / Air): delicate crisp shimmer (0.18..0.58), 2.41s seamless loop
+    {
+      minScale: 0.18, maxScale: 0.58, kfDuration: 2.41, basicDuration: 0.39, timeOffset: 1.13,
+      values: [0.20, 0.58, 0.22, 0.44, 0.18, 0.54, 0.24, 0.40, 0.20],
+      times:  [0.00, 0.08, 0.24, 0.33, 0.52, 0.60, 0.77, 0.86, 1.00]
+    }
   ],
 
   // Middle row: interactive vibrancy capsule progress bar + restrained monospaced time labels
@@ -195,10 +227,18 @@ let artistLabel = null;
 let eqContainer = null;
 let eqBars = [];
 let isWaveformAnimating = false;
+let eqActiveMode = "idle";   // "idle" | "mirror" | "keyframe" | "basic" | "timer"
+let eqMirrorTimerStop = null;
+let eqMirrorView = null;
+let eqMirrorSilentTicks = 0;
+let eqMirrorDisabled = false;
 let eqFallbackTimerStop = null;
 let eqFallbackPhaseStep = 0;
 let eqTrackSeed = 0;
 let eqAppliedTrackKey = "";
+let eqAppliedStyle = "";
+let eqArtworkAccentColor = null;
+let eqArtworkAccentKey = "";
 let mcControlsProbed = false;
 let nativeWaveformProbed = false;
 let elapsedLabel = null;
@@ -397,6 +437,20 @@ function prefBlurChoice() {
     const raw = pref("blurStyle");
     return (typeof raw === "string" && raw in BLUR_STYLES) ? raw : "Liquid Glass";
   }, "Liquid Glass");
+}
+
+function prefWaveformStyle() {
+  return safe("pref:waveformStyle", () => {
+    const raw = pref("waveformStyle");
+    return (typeof raw === "string" && raw in UI.eqStylePresets) ? raw : "Balanced";
+  }, "Balanced");
+}
+
+function prefWaveformColorMode() {
+  return safe("pref:waveformColor", () => {
+    const raw = pref("waveformColor");
+    return (raw === "White" || raw === "Artwork") ? raw : "Artwork";
+  }, "Artwork");
 }
 
 function prefCornerRadius(cardH) {
@@ -2415,9 +2469,162 @@ function updateSpecularRim(w, h, cornerRadius, choice) {
   }
 }
 
-// ---------------- Calm Verified 6-bar Equalizer (CABasicAnimation + actualDur readback + UIView timer fallback) ----------------
+// ---------------- Artwork Accent Color Extraction (Dynamic Island style, zero malloc) ----------------
+function decodeBase64Bytes(b64) {
+  if (!b64 || typeof b64 !== "string") return null;
+  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const clean = b64.replace(/[^A-Za-z0-9+/=]/g, "");
+  const out = [];
+  for (let i = 0; i < clean.length; i += 4) {
+    const c1 = chars.indexOf(clean.charAt(i));
+    const c2 = chars.indexOf(clean.charAt(i + 1));
+    const c3 = clean.charAt(i + 2) === "=" ? -1 : chars.indexOf(clean.charAt(i + 2));
+    const c4 = clean.charAt(i + 3) === "=" ? -1 : chars.indexOf(clean.charAt(i + 3));
+    if (c1 < 0 || c2 < 0) break;
+    out.push((c1 << 2) | (c2 >> 4));
+    if (c3 >= 0) out.push(((c2 & 15) << 4) | (c3 >> 2));
+    if (c4 >= 0) out.push(((c3 & 3) << 6) | c4);
+  }
+  return out;
+}
+
+function rgbToHsb(r, g, b) {
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const d = max - min;
+  let h = 0;
+  if (d > 1e-6) {
+    if (max === r) h = ((g - b) / d) % 6;
+    else if (max === g) h = (b - r) / d + 2;
+    else h = (r - g) / d + 4;
+    h /= 6;
+    if (h < 0) h += 1;
+  }
+  const s = max > 1e-6 ? (d / max) : 0;
+  return { h, s, b: max };
+}
+
+function extractArtworkAccentColor(fullImage) {
+  if (!fullImage) return null;
+  return safe("extractAccentColor", () => {
+    if (!mrTools || typeof mrTools.C !== "function" || typeof mrTools.wrap !== "function" || typeof mrTools.nativeAt !== "function") {
+      return null;
+    }
+    const tiny = (canCall(fullImage, "imageByPreparingThumbnailOfSize:") &&
+      safeCall(fullImage, "imageByPreparingThumbnailOfSize:", [8, 8])) || fullImage;
+    const cgImg = safeCall(tiny, "CGImage");
+    const cgPtr = (cgImg && typeof cgImg.p === "bigint") ? cgImg.p : 0n;
+    if (!cgPtr) return null;
+
+    const w = Number(mrTools.C("CGImageGetWidth", cgPtr));
+    const h = Number(mrTools.C("CGImageGetHeight", cgPtr));
+    const bpp = Number(mrTools.C("CGImageGetBitsPerPixel", cgPtr));
+    const bpc = Number(mrTools.C("CGImageGetBitsPerComponent", cgPtr));
+    const bpr = Number(mrTools.C("CGImageGetBytesPerRow", cgPtr));
+    const bitmapInfo = Number(mrTools.C("CGImageGetBitmapInfo", cgPtr));
+    if (!(w > 0 && w <= 64 && h > 0 && h <= 64 && bpp === 32 && bpc === 8 && bpr >= w * 4)) {
+      return null;
+    }
+
+    const prov = mrTools.C("CGImageGetDataProvider", cgPtr);
+    if (!prov) return null;
+    const cfData = mrTools.C("CGDataProviderCopyData", prov);
+    if (!cfData) return null;
+
+    let bytes = null;
+    try {
+      const nsData = mrTools.wrap(mrTools.nativeAt(cfData));
+      const len = toSafeNumber(safeCall(nsData, "length"), 0);
+      if (len >= w * h * 4 && len <= 65536 && canCall(nsData, "base64EncodedStringWithOptions:")) {
+        const b64 = toSafeString(safeCall(nsData, "base64EncodedStringWithOptions:", 0));
+        bytes = decodeBase64Bytes(b64);
+      }
+    } finally {
+      try { mrTools.C("CFRelease", cfData); } catch (e) {}
+    }
+
+    if (!bytes || bytes.length < w * h * 4) return null;
+
+    const alphaInfo = bitmapInfo & 0x1F;
+    const byteOrder = bitmapInfo & 0x7000;
+    const isLittle32 = (byteOrder === 0x2000);
+    const alphaFirst = (alphaInfo === 2 || alphaInfo === 4 || alphaInfo === 6);
+    const skipAlpha = (alphaInfo === 5 || alphaInfo === 6);
+    let rIdx = 0, gIdx = 1, bIdx = 2, aIdx = 3;
+    if (isLittle32 && alphaFirst) { rIdx = 2; gIdx = 1; bIdx = 0; aIdx = 3; }
+    else if (isLittle32 && !alphaFirst) { rIdx = 3; gIdx = 2; bIdx = 1; aIdx = 0; }
+    else if (!isLittle32 && alphaFirst) { rIdx = 1; gIdx = 2; bIdx = 3; aIdx = 0; }
+
+    let sinSum = 0, cosSum = 0, satSum = 0, briSum = 0, wSum = 0;
+    for (let y = 0; y < h; y++) {
+      const row = y * bpr;
+      for (let x = 0; x < w; x++) {
+        const off = row + x * 4;
+        if (off + 3 >= bytes.length) continue;
+        const a = skipAlpha ? 255 : bytes[off + aIdx];
+        if (a < 128) continue;
+        const r = bytes[off + rIdx] / 255;
+        const g = bytes[off + gIdx] / 255;
+        const b = bytes[off + bIdx] / 255;
+        const hsb = rgbToHsb(r, g, b);
+        if (hsb.s < 0.14 || hsb.b < 0.12) continue;
+        // Favor saturated, mid-to-bright hues so accent pops cleanly on dark glass
+        const weight = hsb.s * hsb.s * (0.35 + 0.65 * Math.min(1, hsb.b * 1.15));
+        const rad = hsb.h * Math.PI * 2;
+        sinSum += Math.sin(rad) * weight;
+        cosSum += Math.cos(rad) * weight;
+        satSum += hsb.s * weight;
+        briSum += hsb.b * weight;
+        wSum += weight;
+      }
+    }
+
+    if (wSum <= 0.01) {
+      log("Waveform accent color: monochrome artwork -> vibrancy white");
+      return null;
+    }
+
+    let hue = Math.atan2(sinSum, cosSum) / (Math.PI * 2);
+    if (hue < 0) hue += 1;
+    const avgSat = satSum / wSum;
+    const avgBri = briSum / wSum;
+    // Dynamic Island dark-glass boost: vibrant saturation + high luminance so bars never sink into dark glass
+    const outSat = Math.min(0.88, Math.max(0.56, avgSat * 1.22));
+    const outBri = Math.min(1.00, Math.max(0.88, avgBri * 1.25));
+
+    const UIColor = safeClass("UIColor");
+    if (!UIColor || !canCall(UIColor, "colorWithHue:saturation:brightness:alpha:")) return null;
+    const col = safeCall(UIColor, "colorWithHue:saturation:brightness:alpha:", hue, outSat, outBri, 0.94);
+    if (col) {
+      log("Waveform accent color: HSB(h=" + Math.round(hue * 360) + "deg, s=" + outSat.toFixed(2) + ", b=" + outBri.toFixed(2) + ")");
+    }
+    return col;
+  }, null);
+}
+
+function applyWaveformBarColor(choice) {
+  if (!eqBars.length) return;
+  const colorMode = prefWaveformColorMode();
+  const useAccent = (colorMode === "Artwork") && !!eqArtworkAccentColor;
+  const waveColor = useAccent ? eqArtworkAccentColor : makeColor(choice || currentBlurChoice, "waveform");
+  if (!waveColor) return;
+  for (const bar of eqBars) {
+    if (bar) safeCall(bar, "setBackgroundColor:", waveColor);
+  }
+}
+
+// ---------------- Expressive 6-bar Equalizer (Live MRUWaveformView mirror + Asymmetric CAKeyframeAnimation) ----------------
 function equalizerWidth() {
   return Math.ceil(UI.eqBarCount * UI.eqBarWidth + (UI.eqBarCount - 1) * UI.eqBarGap);
+}
+
+function stopEqMirrorTimer() {
+  if (eqMirrorTimerStop) {
+    safe("stopEqMirror", () => eqMirrorTimerStop());
+    eqMirrorTimerStop = null;
+  }
+  eqMirrorView = null;
+  eqMirrorSilentTicks = 0;
 }
 
 function stopEqFallbackTimer() {
@@ -2425,6 +2632,30 @@ function stopEqFallbackTimer() {
     safe("stopEqFallback", () => eqFallbackTimerStop());
     eqFallbackTimerStop = null;
   }
+}
+
+function makeNSNumberArray(nums) {
+  const NSMutArr = safeClass("NSMutableArray");
+  if (NSMutArr && canCall(NSMutArr, "arrayWithCapacity:")) {
+    const arr = safeCall(NSMutArr, "arrayWithCapacity:", nums.length);
+    if (arr && canCall(arr, "addObject:")) {
+      for (let i = 0; i < nums.length; i++) {
+        const n = makeNSNumber(nums[i]);
+        if (n !== null && n !== undefined) safeCall(arr, "addObject:", n);
+      }
+      if (!canCall(arr, "count") || toSafeNumber(safeCall(arr, "count"), 0) === nums.length) {
+        return arr;
+      }
+    }
+  }
+  return nums.map(v => makeNSNumber(v));
+}
+
+function scaleValueForPreset(rawScale, minScale, preset) {
+  const amp = preset ? preset.ampScale : 1.0;
+  const base = minScale * 0.92;
+  const scaled = base + (rawScale - base) * amp;
+  return Number(Math.min(1.0, Math.max(0.16, scaled)).toFixed(3));
 }
 
 function setEqBarsScale(scaleY, targetAlpha, animate) {
@@ -2456,11 +2687,136 @@ function setEqBarsScale(scaleY, targetAlpha, animate) {
   });
 }
 
+// Priority 1 (Optional, strict read-only): Find an already-living visible MRUWaveformView (Dynamic Island) — ZERO alloc/init!
+function readLiveMRUAmplitudes(wfView) {
+  if (!wfView || eqMirrorDisabled) return null;
+  try {
+    if (safeCall(wfView, "isHidden")) return null;
+    const alpha = safeCall(wfView, "alpha");
+    if (typeof alpha === "number" && alpha <= 0.05) return null;
+    const win = safeCall(wfView, "window");
+    if (!win || safeCall(win, "isHidden")) return null;
+
+    // 1a. Try read-only waveformData.amplitudes (or data.amplitudes)
+    const wfData = canCall(wfView, "waveformData") ? safeCall(wfView, "waveformData") : null;
+    if (wfData) {
+      let rawAmps = null;
+      if (canCall(wfData, "amplitudes")) rawAmps = safeCall(wfData, "amplitudes");
+      else if (canCall(wfData, "data")) rawAmps = safeCall(wfData, "data");
+      if (Array.isArray(rawAmps) && rawAmps.length >= 4) {
+        let maxV = 0;
+        const out = [];
+        for (let i = 0; i < UI.eqBarCount; i++) {
+          const idx = Math.min(rawAmps.length - 1, Math.floor((i * rawAmps.length) / UI.eqBarCount));
+          const v = Math.min(1, Math.max(0, toSafeNumber(rawAmps[idx], 0)));
+          if (v > maxV) maxV = v;
+          out.push(v);
+        }
+        if (maxV > 0.025) return out;
+      }
+    }
+
+    // 1b. Try read-only bar subview heights normalized to MRUWaveformView height
+    const hostB = safeCall(wfView, "bounds");
+    const hostH = (isValidRect(hostB) && hostB[3] > 6) ? hostB[3] : 0;
+    const barList = (canCall(wfView, "bars") ? safeCall(wfView, "bars") : null) || safeCall(wfView, "subviews");
+    if (hostH > 6 && Array.isArray(barList) && barList.length >= UI.eqBarCount) {
+      let maxV = 0;
+      const out = [];
+      for (let i = 0; i < UI.eqBarCount; i++) {
+        const b = barList[i];
+        if (!b) { out.push(0); continue; }
+        const layer = safeCall(b, "layer");
+        const pres = (layer && canCall(layer, "presentationLayer")) ? safeCall(layer, "presentationLayer") : null;
+        const rect = (pres && canCall(pres, "frame") ? safeCall(pres, "frame") : null) || safeCall(b, "frame");
+        const h = (isValidRect(rect) && rect[3] > 0) ? rect[3] : 0;
+        const v = Math.min(1, Math.max(0, h / hostH));
+        if (v > maxV) maxV = v;
+        out.push(v);
+      }
+      if (maxV > 0.12) return out;
+    }
+    return null;
+  } catch (e) {
+    eqMirrorDisabled = true;
+    log("Waveform mirror disabled after read error (safe fallback): " + e);
+    return null;
+  }
+}
+
+function findLiveMRUWaveformView() {
+  if (eqMirrorDisabled || typeof views !== "function") return null;
+  if (!safeClass("MRUWaveformView")) return null;
+  try {
+    const list = views("MRUWaveformView");
+    if (!Array.isArray(list) || !list.length) return null;
+    for (const v of list) {
+      const amps = readLiveMRUAmplitudes(v);
+      if (amps) return { view: v, amps };
+    }
+  } catch (e) {
+    eqMirrorDisabled = true;
+    log("Waveform mirror scan disabled (safe fallback): " + e);
+  }
+  return null;
+}
+
+function applyMirroredAmplitudes(amps) {
+  if (!eqBars.length || !Array.isArray(amps)) return;
+  const preset = UI.eqStylePresets[prefWaveformStyle()] || UI.eqStylePresets["Balanced"];
+  safe("eqMirrorApply", () => {
+    const UIV = safeClass("UIView");
+    const canUIAnim = !!(UIV && canCall(UIV, "beginAnimations:context:") &&
+      canCall(UIV, "setAnimationDuration:") && canCall(UIV, "commitAnimations"));
+    if (canUIAnim) {
+      safeCall(UIV, "beginAnimations:context:", null, null);
+      safeCall(UIV, "setAnimationDuration:", UI.eqMirrorAnimDuration);
+      if (canCall(UIV, "setAnimationBeginsFromCurrentState:")) {
+        safeCall(UIV, "setAnimationBeginsFromCurrentState:", true);
+      }
+      if (canCall(UIV, "setAnimationCurve:")) {
+        safeCall(UIV, "setAnimationCurve:", 2);
+      }
+    }
+    for (let i = 0; i < eqBars.length; i++) {
+      const bar = eqBars[i];
+      if (!bar) continue;
+      const spec = UI.eqBarsSpec[i] || UI.eqBarsSpec[0];
+      const raw = spec.minScale + amps[i] * (spec.maxScale - spec.minScale);
+      const s = scaleValueForPreset(raw, spec.minScale, preset);
+      safeCall(bar, "setBounds:", [0, 0, UI.eqBarWidth, UI.eqBaseHeight]);
+      safeCall(bar, "setTransform:", [1, 0, 0, s, 0, 0]);
+    }
+    if (eqContainer) safeCall(eqContainer, "setAlpha:", UI.eqAlphaPlaying);
+    if (canUIAnim) safeCall(UIV, "commitAnimations");
+  });
+}
+
+function stepEqMirror() {
+  if (!active || !isWaveformAnimating || eqActiveMode !== "mirror" || !mediaState.isPlaying || !isHomeScreenVisible() || isScrubbing) {
+    stopEqMirrorTimer();
+    return;
+  }
+  const amps = readLiveMRUAmplitudes(eqMirrorView);
+  if (amps) {
+    eqMirrorSilentTicks = 0;
+    applyMirroredAmplitudes(amps);
+    return;
+  }
+  eqMirrorSilentTicks++;
+  if (eqMirrorSilentTicks >= 5 || eqMirrorDisabled) {
+    stopEqMirrorTimer();
+    log("Equalizer mode -> Procedural (Dynamic Island mirror inactive)");
+    startProceduralEqualizer();
+  }
+}
+
 function stepEqFallbackTimer() {
-  if (!active || !isWaveformAnimating || !mediaState.hasTrack || !mediaState.isPlaying || !isHomeScreenVisible() || isScrubbing) {
+  if (!active || !isWaveformAnimating || eqActiveMode !== "timer" || !mediaState.hasTrack || !mediaState.isPlaying || !isHomeScreenVisible() || isScrubbing) {
     syncEqualizerState(false);
     return;
   }
+  const preset = UI.eqStylePresets[prefWaveformStyle()] || UI.eqStylePresets["Balanced"];
   safe("eqFallbackTick", () => {
     eqFallbackPhaseStep++;
     const t = eqFallbackPhaseStep * UI.eqFallbackInterval;
@@ -2474,17 +2830,18 @@ function stepEqFallbackTimer() {
         safeCall(UIV, "setAnimationBeginsFromCurrentState:", true);
       }
       if (canCall(UIV, "setAnimationCurve:")) {
-        safeCall(UIV, "setAnimationCurve:", 0); // UIViewAnimationCurveEaseInOut
+        safeCall(UIV, "setAnimationCurve:", 0);
       }
     }
     for (let i = 0; i < eqBars.length; i++) {
       const bar = eqBars[i];
       if (!bar) continue;
       const spec = UI.eqBarsSpec[i] || UI.eqBarsSpec[0];
-      // Full round-trip period = spec.duration * 2 (1.36s .. 2.30s)
-      const wave = 0.5 + 0.5 * Math.sin(((t + spec.timeOffset) / (spec.duration * 2)) * Math.PI * 2);
-      const scale = spec.minScale + wave * (spec.maxScale - spec.minScale);
-      const h = Number((UI.eqBaseHeight * scale).toFixed(2));
+      const period = spec.basicDuration * 2 * preset.durMult;
+      const wave = 0.5 + 0.5 * Math.sin(((t + spec.timeOffset) / period) * Math.PI * 2);
+      const raw = spec.minScale + wave * (spec.maxScale - spec.minScale);
+      const s = scaleValueForPreset(raw, spec.minScale, preset);
+      const h = Number((UI.eqBaseHeight * s).toFixed(2));
       safeCall(bar, "setTransform:", [1, 0, 0, 1, 0, 0]);
       safeCall(bar, "setBounds:", [0, 0, UI.eqBarWidth, h]);
     }
@@ -2493,7 +2850,58 @@ function stepEqFallbackTimer() {
   });
 }
 
-function applyBarBasicAnimation(bar, spec, barIndex) {
+// Priority 2: Asymmetric Attack/Release Band-Profiled CAKeyframeAnimation (seamless start==end loops, 2.41..3.31s)
+function applyBarKeyframeAnimation(bar, spec, barIndex, preset) {
+  const layer = safeCall(bar, "layer");
+  if (!layer || !canCall(layer, "addAnimation:forKey:")) return { ok: false, actualDur: NaN, durMismatch: false };
+
+  return safe("eqKeyframe", () => {
+    const CAKeyframe = safeClass("CAKeyframeAnimation");
+    if (!CAKeyframe || !canCall(CAKeyframe, "animationWithKeyPath:")) return { ok: false, actualDur: NaN, durMismatch: false };
+    const anim = safeCall(CAKeyframe, "animationWithKeyPath:", "transform.scale.y");
+    if (!anim) return { ok: false, actualDur: NaN, durMismatch: false };
+
+    const seedJitter = (((eqTrackSeed || 0) >>> (barIndex * 3)) % 30) / 100;
+    const targetDur = Number((spec.kfDuration * preset.durMult).toFixed(2));
+    const offset = Number(((spec.timeOffset + seedJitter) % targetDur).toFixed(2));
+    const scaledValues = spec.values.map(v => scaleValueForPreset(v, spec.minScale, preset));
+    // Guarantee exact seamless loop endpoint equality (start === end)
+    scaledValues[scaledValues.length - 1] = scaledValues[0];
+
+    const nsVals = makeNSNumberArray(scaledValues);
+    const nsTimes = makeNSNumberArray(spec.times);
+    if (!nsVals || !nsTimes) return { ok: false, actualDur: NaN, durMismatch: false };
+
+    safeCall(anim, "setValues:", nsVals);
+    safeCall(anim, "setKeyTimes:", nsTimes);
+    safeCall(anim, "setDuration:", targetDur);
+    safeCall(anim, "setRepeatCount:", 1e9);
+    safeCall(anim, "setRemovedOnCompletion:", false);
+    safeCall(anim, "setTimeOffset:", offset);
+    safeCall(anim, "setCalculationMode:", "linear");
+
+    // Verify real anim.duration readback (guards against 0.25s bridge default bug!)
+    const actualDur = canCall(anim, "duration") ? toSafeNumber(safeCall(anim, "duration"), NaN) : targetDur;
+    const durMismatch = !Number.isFinite(actualDur) || Math.abs(actualDur - targetDur) > 0.08;
+    if (durMismatch) {
+      return { ok: false, actualDur, durMismatch: true };
+    }
+
+    const CAMTF = safeClass("CAMediaTimingFunction");
+    if (CAMTF) {
+      const ease = safeCall(CAMTF, "functionWithName:", "easeInEaseOut");
+      if (ease) safeCall(anim, "setTimingFunction:", ease);
+    }
+
+    safeCall(layer, "removeAnimationForKey:", EQ_ANIM_KEY);
+    safeCall(layer, "addAnimation:forKey:", anim, EQ_ANIM_KEY);
+    const attached = canCall(layer, "animationForKey:") ? !!safeCall(layer, "animationForKey:", EQ_ANIM_KEY) : true;
+    return { ok: attached, actualDur, durMismatch: false };
+  }, { ok: false, actualDur: NaN, durMismatch: false });
+}
+
+// Priority 3: Verified CABasicAnimation fallback (v0.4.10 balanced timing + actualDur check)
+function applyBarBasicAnimation(bar, spec, barIndex, preset) {
   const layer = safeCall(bar, "layer");
   if (!layer || !canCall(layer, "addAnimation:forKey:")) return { ok: false, actualDur: NaN, durMismatch: false };
 
@@ -2504,18 +2912,19 @@ function applyBarBasicAnimation(bar, spec, barIndex) {
     if (!anim) return { ok: false, actualDur: NaN, durMismatch: false };
 
     const seedJitter = (((eqTrackSeed || 0) >>> (barIndex * 3)) % 20) / 100;
-    const targetDur = spec.duration;
+    const targetDur = Number((spec.basicDuration * preset.durMult).toFixed(2));
     const offset = Number(((spec.timeOffset + seedJitter) % (targetDur * 2)).toFixed(2));
+    const fromVal = scaleValueForPreset(spec.minScale, spec.minScale, preset);
+    const toVal = scaleValueForPreset(spec.maxScale, spec.minScale, preset);
 
-    safeCall(anim, "setFromValue:", makeNSNumber(spec.minScale));
-    safeCall(anim, "setToValue:", makeNSNumber(spec.maxScale));
+    safeCall(anim, "setFromValue:", makeNSNumber(fromVal));
+    safeCall(anim, "setToValue:", makeNSNumber(toVal));
     safeCall(anim, "setDuration:", targetDur);
     safeCall(anim, "setAutoreverses:", true);
     safeCall(anim, "setRepeatCount:", 1e9);
     safeCall(anim, "setRemovedOnCompletion:", false);
     safeCall(anim, "setTimeOffset:", offset);
 
-    // Read back actual duration immediately after setDuration: to catch 0.25s bridge mismatch!
     const actualDur = canCall(anim, "duration") ? toSafeNumber(safeCall(anim, "duration"), NaN) : targetDur;
     const durMismatch = !Number.isFinite(actualDur) || Math.abs(actualDur - targetDur) > 0.08;
     if (durMismatch) {
@@ -2568,6 +2977,76 @@ function probeNativeWaveformReadOnlyOnce() {
   });
 }
 
+function startProceduralEqualizer() {
+  stopEqMirrorTimer();
+  stopEqFallbackTimer();
+  const styleName = prefWaveformStyle();
+  const colorMode = prefWaveformColorMode();
+  const preset = UI.eqStylePresets[styleName] || UI.eqStylePresets["Balanced"];
+  eqAppliedStyle = styleName;
+
+  // Try Priority 2: Asymmetric Attack/Release CAKeyframeAnimation
+  let kfOkCount = 0;
+  let kfMismatch = false;
+  const kfActualDurs = [];
+  safe("eqStartKeyframe", () => {
+    setEqBarsScale(UI.eqPlayingRestScaleY, UI.eqAlphaPlaying, false);
+    for (let i = 0; i < eqBars.length; i++) {
+      const bar = eqBars[i];
+      const spec = UI.eqBarsSpec[i] || UI.eqBarsSpec[0];
+      const res = bar ? applyBarKeyframeAnimation(bar, spec, i, preset) : { ok: false, actualDur: NaN, durMismatch: false };
+      if (res.durMismatch) kfMismatch = true;
+      if (res.ok) kfOkCount++;
+      kfActualDurs.push(Number.isFinite(res.actualDur) ? (res.actualDur.toFixed(2) + "s") : "NaN");
+    }
+    if (eqContainer) safeCall(eqContainer, "setAlpha:", UI.eqAlphaPlaying);
+  });
+
+  if (!kfMismatch && kfOkCount === eqBars.length) {
+    eqActiveMode = "keyframe";
+    log("Equalizer active: mode=CAKeyframeAnimation style=" + styleName + " color=" + colorMode +
+      " actualDur=[" + kfActualDurs.join(",") + "]");
+    return;
+  }
+
+  // Try Priority 3: Verified CABasicAnimation fallback (v0.4.10 balance)
+  let basicOkCount = 0;
+  let basicMismatch = false;
+  const basicActualDurs = [];
+  safe("eqStartBasic", () => {
+    for (let i = 0; i < eqBars.length; i++) {
+      const bar = eqBars[i];
+      const spec = UI.eqBarsSpec[i] || UI.eqBarsSpec[0];
+      const res = bar ? applyBarBasicAnimation(bar, spec, i, preset) : { ok: false, actualDur: NaN, durMismatch: false };
+      if (res.durMismatch) basicMismatch = true;
+      if (res.ok) basicOkCount++;
+      basicActualDurs.push(Number.isFinite(res.actualDur) ? (res.actualDur.toFixed(2) + "s") : "NaN");
+    }
+  });
+
+  if (!basicMismatch && basicOkCount === eqBars.length) {
+    eqActiveMode = "basic";
+    log("Equalizer active: mode=CABasicAnimation style=" + styleName + " color=" + colorMode +
+      " actualDur=[" + basicActualDurs.join(",") + "] (kfFallback=" + (kfMismatch ? "durMismatch" : "unavailable") + ")");
+    return;
+  }
+
+  // Final fallback: 0.26s UIViewTimer
+  safe("eqClearForFallback", () => {
+    for (const bar of eqBars) {
+      if (!bar) continue;
+      const layer = safeCall(bar, "layer");
+      if (layer) safeCall(layer, "removeAnimationForKey:", EQ_ANIM_KEY);
+    }
+  });
+  eqActiveMode = "timer";
+  eqFallbackPhaseStep = 0;
+  stepEqFallbackTimer();
+  eqFallbackTimerStop = every(UI.eqFallbackInterval, () => stepEqFallbackTimer());
+  log("Equalizer active: mode=UIViewTimer style=" + styleName + " color=" + colorMode +
+    " actualDur=[" + UI.eqFallbackInterval + "s/" + UI.eqFallbackAnimDuration + "s]");
+}
+
 function syncEqualizerState(shouldAnimate) {
   if (!eqContainer || !eqBars.length) return;
   const want = !!shouldAnimate;
@@ -2576,45 +3055,37 @@ function syncEqualizerState(shouldAnimate) {
   if (want === isWaveformAnimating) return;
 
   if (want) {
-    stopEqFallbackTimer();
-    let okCount = 0;
-    let sawDurMismatch = false;
-    const actualDurs = [];
-
-    safe("eqStart", () => {
-      setEqBarsScale(UI.eqPlayingRestScaleY, UI.eqAlphaPlaying, false);
-      for (let i = 0; i < eqBars.length; i++) {
-        const bar = eqBars[i];
-        const spec = UI.eqBarsSpec[i] || UI.eqBarsSpec[0];
-        const res = bar ? applyBarBasicAnimation(bar, spec, i) : { ok: false, actualDur: NaN, durMismatch: false };
-        if (res.durMismatch) sawDurMismatch = true;
-        if (res.ok) okCount++;
-        actualDurs.push(Number.isFinite(res.actualDur) ? (res.actualDur.toFixed(2) + "s") : "NaN");
-      }
-      if (eqContainer) safeCall(eqContainer, "setAlpha:", UI.eqAlphaPlaying);
-    });
-
     isWaveformAnimating = true;
+    applyWaveformBarColor(currentBlurChoice);
 
-    if (!sawDurMismatch && okCount === eqBars.length) {
-      log("Equalizer active: mode=CABasicAnimation actualDur=[" + actualDurs.join(",") + "]");
-    } else {
-      // Remove any mismatched CA animations and switch cleanly to 0.26s UIView timer
-      safe("eqClearForFallback", () => {
+    // Priority 1: Optional read-only mirroring from already-living visible MRUWaveformView (Dynamic Island)
+    const liveMirror = findLiveMRUWaveformView();
+    if (liveMirror && liveMirror.view && liveMirror.amps) {
+      stopEqFallbackTimer();
+      stopEqMirrorTimer();
+      safe("eqClearForMirror", () => {
         for (const bar of eqBars) {
           if (!bar) continue;
           const layer = safeCall(bar, "layer");
           if (layer) safeCall(layer, "removeAnimationForKey:", EQ_ANIM_KEY);
         }
       });
-      eqFallbackPhaseStep = 0;
-      stepEqFallbackTimer();
-      eqFallbackTimerStop = every(UI.eqFallbackInterval, () => stepEqFallbackTimer());
-      log("Equalizer active: mode=UIViewTimer actualDur=[" + UI.eqFallbackInterval + "s/" + UI.eqFallbackAnimDuration + "s]" +
-        " (reason=" + (sawDurMismatch ? "caDurMismatch:" + actualDurs.join(",") : "caUnavailable") + ")");
+      eqActiveMode = "mirror";
+      eqMirrorView = liveMirror.view;
+      eqMirrorSilentTicks = 0;
+      eqAppliedStyle = prefWaveformStyle();
+      applyMirroredAmplitudes(liveMirror.amps);
+      eqMirrorTimerStop = every(UI.eqMirrorInterval, () => stepEqMirror());
+      log("Equalizer active: mode=LiveMirror(MRUWaveformView) style=" + eqAppliedStyle + " color=" + prefWaveformColorMode());
+      return;
     }
+
+    // Priority 2/3: Asymmetric CAKeyframeAnimation -> CABasicAnimation -> UIViewTimer
+    startProceduralEqualizer();
   } else {
     isWaveformAnimating = false;
+    eqActiveMode = "idle";
+    stopEqMirrorTimer();
     stopEqFallbackTimer();
     safe("eqStop", () => {
       for (const bar of eqBars) {
@@ -3012,11 +3483,7 @@ function applyThemeColors(choice) {
   if (progressFill && activeFillColor) safeCall(progressFill, "setBackgroundColor:", activeFillColor);
   if (artworkView && artBg) safeCall(artworkView, "setBackgroundColor:", artBg);
   if (artworkView && artIconTint) safeCall(artworkView, "setTintColor:", artIconTint);
-  if (waveColor) {
-    for (const bar of eqBars) {
-      if (bar) safeCall(bar, "setBackgroundColor:", waveColor);
-    }
-  }
+  applyWaveformBarColor(choice);
 
   setButtonSymbol(prevButton, "backward.fill", UI.sideIconSize, "⏮", btnSideColor);
   setButtonSymbol(
@@ -3406,11 +3873,21 @@ function renderMediaState(artData) {
         safeCall(artworkView, "setContentMode:", 2); // ScaleAspectFill
         safeCall(artworkView, "setImage:", appliedImg);
         if (ambientArtView) safeCall(ambientArtView, "setImage:", ambientImg);
+        if (mediaState.artworkKey !== eqArtworkAccentKey) {
+          eqArtworkAccentKey = mediaState.artworkKey;
+          eqArtworkAccentColor = extractArtworkAccentColor(ambientImg || appliedImg);
+          applyWaveformBarColor(currentBlurChoice);
+        }
       } else {
         safeCall(artworkView, "setContentMode:", 4); // Center
         const placeholderImg = makeSymbolImage("music.note", UI.placeholderSymbolSize, 5);
         safeCall(artworkView, "setImage:", placeholderImg);
         if (ambientArtView) safeCall(ambientArtView, "setImage:", null);
+        if (eqArtworkAccentColor || eqArtworkAccentKey) {
+          eqArtworkAccentKey = "";
+          eqArtworkAccentColor = null;
+          applyWaveformBarColor(currentBlurChoice);
+        }
       }
     }
 
@@ -3451,9 +3928,14 @@ function detach(reason) {
     eqContainer = null;
     eqBars = [];
     isWaveformAnimating = false;
+    eqActiveMode = "idle";
+    stopEqMirrorTimer();
     stopEqFallbackTimer();
     eqFallbackPhaseStep = 0;
     eqAppliedTrackKey = "";
+    eqAppliedStyle = "";
+    eqArtworkAccentColor = null;
+    eqArtworkAccentKey = "";
     elapsedLabel = null;
     remainingLabel = null;
     progressHitView = null;
@@ -3658,8 +4140,16 @@ every(6, () => {
 });
 
 onPrefs(() => {
-  log("Prefs changed: updating card layout/style/auto-hide");
+  log("Prefs changed: updating card layout/style/waveform/auto-hide");
   updateLayoutAndStyle(true);
+  applyWaveformBarColor(currentBlurChoice);
+  if (isWaveformAnimating && prefWaveformStyle() !== eqAppliedStyle) {
+    if (eqActiveMode !== "mirror") {
+      startProceduralEqualizer();
+    } else {
+      eqAppliedStyle = prefWaveformStyle();
+    }
+  }
   updateAutoHideState("prefs", true);
 });
 
