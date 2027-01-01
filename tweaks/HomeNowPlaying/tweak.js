@@ -1,13 +1,80 @@
-// HomeNowPlaying (Step 2) for jinsb
+// HomeNowPlaying (Step 3) for jinsb
 // Target: iPhone 17 Pro / iOS 27.2.1 (SpringBoard Home Screen dock area)
-// Displays live Now Playing metadata, artwork, elapsed/duration progress, and playback controls.
+// Displays live Now Playing metadata, artwork, elapsed/remaining progress bar, waveform indicator,
+// and centered playback controls in a 3-row dark translucent blur card.
 // Compatible with both resident mode (resident.js) and bridge mode (Script.m).
 
-const VERSION = "0.2.0";
+const VERSION = "0.3.0";
 const TAG = 0x484E50;          // "HNP" (4738640)
 const BTN_PREV_TAG = 0x484E51;
 const BTN_TOGGLE_TAG = 0x484E52;
 const BTN_NEXT_TAG = 0x484E53;
+
+// ---------------- Tunable UI layout & style constants ----------------
+const UI = {
+  // Card geometry & chrome
+  defaultHeight: 154,          // pt (pref range: 140..180)
+  minHeight: 140,
+  maxHeight: 180,
+  defaultSideInset: 12,        // pt (pref range: 6..40)
+  minSideInset: 6,
+  maxSideInset: 40,
+  defaultBottomOffset: 16,     // pt (pref range: 0..100)
+  minBottomOffset: 0,
+  maxBottomOffset: 100,
+  defaultCornerRadius: 28,     // pt (pref range: 16..36, continuous curve)
+  minCornerRadius: 16,
+  maxCornerRadius: 36,
+  borderWidth: 0.75,           // pt (0.5..1.0 subtle rim)
+  borderAlphaDark: 0.18,
+  borderAlphaLight: 0.16,
+  darkScrimAlpha: 0.14,        // subtle smoked-glass darkening over dark blur
+
+  // Inner padding & row spacing
+  padX: 18,
+  padTop: 15,
+  padBottom: 10,
+  topToMidGap: 14,
+  midToBottomGap: 6,
+
+  // Top row: artwork, title/artist, waveform
+  artworkSize: 48,             // pt (44..48 square)
+  artworkCornerRadius: 10,
+  artworkGap: 12,
+  artworkThumbPx: 144,         // @3x thumbnail target for 48pt
+  placeholderSymbolSize: 20,
+  titleFontSize: 16,
+  titleFontWeight: 0.4,        // UIFontWeightBold
+  titleHeight: 21,
+  artistFontSize: 14.5,
+  artistFontWeight: 0.0,       // UIFontWeightRegular
+  artistHeight: 19,
+  titleArtistGap: 2,
+  waveformSize: 22,
+  waveformSymbolSize: 17,
+  waveformAlphaPlaying: 0.78,
+  waveformAlphaPaused: 0.24,
+
+  // Middle row: elapsed time, progress bar, remaining time (-M:SS)
+  timeFontSize: 12,
+  timeFontWeight: 0.15,        // slightly crisp regular/medium
+  timeLabelHeight: 16,
+  elapsedLabelWidth: 40,
+  remainingLabelWidth: 46,     // extra width for leading "-" sign
+  timeBarGap: 8,
+  progressHeight: 5.5,
+  progressTrackAlpha: 0.24,
+  progressFillAlpha: 0.90,
+
+  // Bottom row: transport control buttons
+  buttonHitWidth: 64,
+  buttonHitHeight: 44,
+  buttonSpacing: 74,           // center-to-center distance from middle button
+  sideIconSize: 23,
+  playPauseIconSize: 29,
+  buttonSymbolWeight: 7,       // UIImageSymbolWeightBold
+  buttonTapAlpha: 0.42
+};
 
 const BLUR_STYLES = {
   "Dark Thin": 17,       // UIBlurEffectStyleSystemThinMaterialDark
@@ -36,12 +103,13 @@ let active = true;
 let parentView = null;
 let cardView = null;
 let blurView = null;
+let scrimView = null;
 let artworkView = null;
 let titleLabel = null;
 let artistLabel = null;
 let statusIconView = null;
 let elapsedLabel = null;
-let durationLabel = null;
+let remainingLabel = null;
 let progressTrack = null;
 let progressFill = null;
 let prevButton = null;
@@ -94,7 +162,7 @@ let lastLoggedSignature = "";
 let lastRenderedArtworkKey = "";
 let lastRenderedPlaying = null;
 let lastRenderedElapsedText = "";
-let lastRenderedDurationText = "";
+let lastRenderedRemainingText = "";
 let lastRenderedFillWidth = -1;
 
 // ---------------- Safe ObjC / UIKit helpers ----------------
@@ -208,6 +276,11 @@ function prefBlurChoice() {
   }, "Dark Thin");
 }
 
+function prefCornerRadius(cardH) {
+  const configured = prefNumber("cornerRadius", UI.minCornerRadius, UI.maxCornerRadius, UI.defaultCornerRadius);
+  return Math.min(configured, Math.floor(cardH / 2));
+}
+
 function dictGet(dict, key) {
   if (!dict) return null;
   try {
@@ -301,7 +374,6 @@ function isHomeScreenVisible() {
     const wAlpha = safeCall(win, "alpha");
     if (typeof wAlpha === "number" && wAlpha <= 0.01) return false;
 
-    // Check SpringBoard backlight & lock screen state if classes/selectors exist
     const BL = safeClass("SBBacklightController");
     if (BL) {
       const bl = safeCall(BL, "sharedInstanceIfExists");
@@ -359,7 +431,6 @@ function initMediaRemoteBridge() {
     if (typeof tools.C !== "function" || typeof tools.F !== "function") return;
     mrTools = tools;
 
-    // Ensure MediaRemote framework is loaded if not already mapped
     let hasGet = false;
     let hasCmd = false;
     try { hasGet = !!tools.F("MRMediaRemoteGetNowPlayingInfo"); } catch (e) {}
@@ -377,7 +448,6 @@ function initMediaRemoteBridge() {
       try {
         mrMainQueue = tools.F("_dispatch_main_q");
         if (mrMainQueue) {
-          // Create ONE reusable TMLBlock (prevents leaking blocks across refreshes)
           mrCallbackBlock = tools.block(rawInfo => {
             mrInFlight = false;
             const mode = mrRequestMode;
@@ -502,11 +572,14 @@ function applyMediaInfo(info, apiName, mcHint) {
     if (sig !== lastLoggedSignature) {
       lastLoggedSignature = sig;
       if (hasTrack) {
+        const liveEl = computeLiveElapsed();
+        const rem = duration > 0 ? Math.max(0, Math.round(duration) - Math.floor(liveEl)) : -1;
         log("Media update [api=" + apiName + "]: state=" + (mediaState.isPlaying ? "playing" : "paused") +
           " title=" + JSON.stringify(title || "(none)") +
           " artist=" + JSON.stringify(artist || "(none)") +
           " artwork=" + (artBytes > 0 ? "yes(" + artBytes + "B)" : "no") +
-          " elapsed=" + formatTime(computeLiveElapsed()) +
+          " elapsed=" + formatTime(liveEl) +
+          " remaining=" + (rem >= 0 ? "-" + formatTime(rem) : "--:--") +
           " duration=" + formatTime(duration));
       } else {
         log("Media update [api=" + apiName + "]: state=idle (no active track)");
@@ -547,7 +620,6 @@ function refreshMedia(reason, allowFallbackMR) {
 
       if (sbUsed && (sbGotData || !mrHasGetInfo || !allowFallbackMR)) {
         applyMediaInfo(sbInfo, "SBMediaController", sbHint);
-        // If SBMediaController says a track exists but lacks artwork or title, supplement via MediaRemote once
         if (allowFallbackMR && mrHasGetInfo && sbHint.hasTrack && (!mediaState.title || !mediaState.hasArtwork)) {
           requestMediaRemoteInfo("supplement");
         }
@@ -555,12 +627,10 @@ function refreshMedia(reason, allowFallbackMR) {
       }
     }
 
-    // Fallback: query MediaRemote directly (async on main queue)
     if (mrHasGetInfo && requestMediaRemoteInfo("fallback")) {
       return;
     }
 
-    // If neither returned data, ensure clean idle UI
     applyMediaInfo(null, mc ? "SBMediaController" : "none", sbHint);
   });
 }
@@ -577,7 +647,7 @@ function scheduleMediaRefresh(delaySec, reason) {
 // ---------------- Playback control commands ----------------
 function flashButton(btn) {
   if (!btn) return;
-  safeCall(btn, "setAlpha:", 0.45);
+  safeCall(btn, "setAlpha:", UI.buttonTapAlpha);
   after(0.12, () => {
     if (btn) safeCall(btn, "setAlpha:", 1.0);
   });
@@ -634,7 +704,6 @@ function sendPlaybackCommand(action) {
       log("WARN: Control [" + action + "] had no available API");
     }
 
-    // Refresh UI shortly after command so play/pause icon and track info update immediately
     after(0.25, () => { if (active) refreshMedia("cmd-fast-" + action, true); });
     after(0.9, () => { if (active) refreshMedia("cmd-settle-" + action, true); });
   });
@@ -668,7 +737,6 @@ function wireButton(btn, actionName, tag) {
     const sel = actionName === "prev" ? "hnp_prev:" : actionName === "next" ? "hnp_next:" : "hnp_toggle:";
     safeCall(btn, "addTarget:action:forControlEvents:", target, sel, 64); // TouchUpInside
   } else {
-    // Bridge-mode (Script.m) fallback without newClass: bind a harmless selector and intercept by button tag
     safeCall(btn, "addTarget:action:forControlEvents:", btn, "isHidden", 64);
     if (!bridgeBtnHookInstalled && typeof hook === "function") {
       bridgeBtnHookInstalled = true;
@@ -688,7 +756,6 @@ function wireButton(btn, actionName, tag) {
 }
 
 function registerObserversAndHooks() {
-  // 1. NSNotificationCenter observers (requires newClass target)
   const target = ensureActionTarget();
   if (target && !observersRegistered) {
     safe("registerNotifications", () => {
@@ -708,7 +775,6 @@ function registerObserversAndHooks() {
     });
   }
 
-  // 2. Event-driven hooks (low-frequency lifecycle / media change methods only)
   if (!hooksInstalled && typeof hook === "function") {
     hooksInstalled = true;
     const hooked = [];
@@ -744,7 +810,6 @@ function registerObserversAndHooks() {
     }
   }
 
-  // 3. Darwin display / lock notifications (resident mode only)
   if (!darwinStops.length && typeof onPost === "function") {
     safe("onPost", () => {
       darwinStops.push(onPost("com.apple.springboard.lockstate", () => {
@@ -846,29 +911,49 @@ function isLightStyle(choice) {
   return choice === "Light Thin";
 }
 
+function isDarkStyle(choice) {
+  return choice === "Dark Thin" || choice === "Dark Ultra Thin";
+}
+
 function makeColor(choice, role) {
   const UIColor = safeClass("UIColor");
   if (!UIColor) return null;
   const light = isLightStyle(choice);
+
   if (role === "primary") {
     if (choice === "System Material") return safeCall(UIColor, "labelColor") || safeCall(UIColor, "whiteColor");
-    return light ? safeCall(UIColor, "blackColor") : safeCall(UIColor, "whiteColor");
+    return safeCall(UIColor, "colorWithWhite:alpha:", light ? 0.05 : 1.0, 0.96);
   }
   if (role === "secondary") {
-    if (choice === "System Material") return safeCall(UIColor, "secondaryLabelColor") || safeCall(UIColor, "colorWithWhite:alpha:", 1.0, 0.7);
-    return safeCall(UIColor, "colorWithWhite:alpha:", light ? 0.0 : 1.0, 0.68);
+    if (choice === "System Material") return safeCall(UIColor, "secondaryLabelColor") || safeCall(UIColor, "colorWithWhite:alpha:", 1.0, 0.62);
+    return safeCall(UIColor, "colorWithWhite:alpha:", light ? 0.0 : 1.0, 0.62);
   }
-  if (role === "tertiary") {
-    return safeCall(UIColor, "colorWithWhite:alpha:", light ? 0.0 : 1.0, 0.22);
+  if (role === "time") {
+    if (choice === "System Material") return safeCall(UIColor, "secondaryLabelColor") || safeCall(UIColor, "colorWithWhite:alpha:", 1.0, 0.60);
+    return safeCall(UIColor, "colorWithWhite:alpha:", light ? 0.0 : 1.0, 0.60);
+  }
+  if (role === "track") {
+    return safeCall(UIColor, "colorWithWhite:alpha:", light ? 0.0 : 1.0, UI.progressTrackAlpha);
   }
   if (role === "fill") {
-    return safeCall(UIColor, "colorWithWhite:alpha:", light ? 0.0 : 1.0, 0.88);
+    return safeCall(UIColor, "colorWithWhite:alpha:", light ? 0.05 : 1.0, UI.progressFillAlpha);
   }
-  if (role === "artBg") {
-    return safeCall(UIColor, "colorWithWhite:alpha:", light ? 0.0 : 1.0, 0.12);
+  if (role === "artPlaceholderBg") {
+    return safeCall(UIColor, "colorWithWhite:alpha:", light ? 0.1 : 0.22, light ? 0.14 : 0.85);
+  }
+  if (role === "artPlaceholderIcon") {
+    return safeCall(UIColor, "colorWithWhite:alpha:", light ? 0.2 : 1.0, 0.55);
+  }
+  if (role === "waveform") {
+    return safeCall(UIColor, "colorWithWhite:alpha:", light ? 0.1 : 1.0, 0.92);
   }
   if (role === "border") {
-    return safeCall(UIColor, "colorWithWhite:alpha:", light ? 0.0 : 1.0, 0.16);
+    return safeCall(UIColor, "colorWithWhite:alpha:", light ? 0.0 : 1.0, light ? UI.borderAlphaLight : UI.borderAlphaDark);
+  }
+  if (role === "scrim") {
+    return isDarkStyle(choice)
+      ? safeCall(UIColor, "colorWithWhite:alpha:", 0.0, UI.darkScrimAlpha)
+      : safeCall(UIColor, "clearColor");
   }
   return safeCall(UIColor, "clearColor");
 }
@@ -907,7 +992,7 @@ function makeSymbolImage(symbolName, pointSize, weight) {
 
 function setButtonSymbol(btn, symbolName, pointSize, fallbackTitle, tintColor) {
   if (!btn) return;
-  const img = makeSymbolImage(symbolName, pointSize, 6); // Semibold
+  const img = makeSymbolImage(symbolName, pointSize, UI.buttonSymbolWeight);
   if (img) {
     safeCall(btn, "setImage:forState:", img, 0);
     safeCall(btn, "setTitle:forState:", "", 0);
@@ -926,21 +1011,21 @@ function computeCardFrame(parent) {
 
   const pw = b[2];
   const ph = b[3];
-  const sideInset = prefNumber("sideInset", 8, 48, 16);
-  const desiredH = prefNumber("cardHeight", 124, 200, 152);
+  const sideInset = prefNumber("sideInset", UI.minSideInset, UI.maxSideInset, UI.defaultSideInset);
+  const desiredH = prefNumber("cardHeight", UI.minHeight, UI.maxHeight, UI.defaultHeight);
 
-  let defaultBottom = 20;
+  let defaultBottom = UI.defaultBottomOffset;
   const insets = safeCall(parent, "safeAreaInsets");
   if (isValidRect(insets) && insets[2] > 0 && insets[2] < 80) {
-    defaultBottom = Math.max(18, Math.round(insets[2] - 12));
+    defaultBottom = Math.max(12, Math.round(insets[2] - 18));
   }
-  const bottomOffset = prefNumber("bottomOffset", 0, 100, defaultBottom);
+  const bottomOffset = prefNumber("bottomOffset", UI.minBottomOffset, UI.maxBottomOffset, defaultBottom);
 
-  const cardW = Math.max(220, Math.round(pw - sideInset * 2));
+  const cardW = Math.max(240, Math.round(pw - sideInset * 2));
   const x = Math.round((pw - cardW) / 2);
 
   if (ph < 220) {
-    const cardH = Math.max(110, Math.min(desiredH, Math.round(ph - 4)));
+    const cardH = Math.max(120, Math.min(desiredH, Math.round(ph - 4)));
     const y = Math.max(0, Math.round((ph - cardH) / 2));
     return [x, y, cardW, cardH];
   }
@@ -951,52 +1036,73 @@ function computeCardFrame(parent) {
 }
 
 function layoutCardSubviews(w, h) {
-  const padX = 16;
-  const topY = Math.max(10, Math.round(h * 0.095));
-  const artSize = Math.min(54, Math.max(40, Math.round(h * 0.34)));
+  const padX = UI.padX;
+  const compact = h < 148 ? (148 - h) : 0;
+  const topY = Math.max(10, Math.round(UI.padTop - compact * 0.35));
+  const artSize = UI.artworkSize;
 
   if (blurView) safeCall(blurView, "setFrame:", [0, 0, w, h]);
+  if (scrimView) safeCall(scrimView, "setFrame:", [0, 0, w, h]);
+
+  // ---- Row 1: Artwork + Title/Artist + Waveform ----
   if (artworkView) {
     safeCall(artworkView, "setFrame:", [padX, topY, artSize, artSize]);
     const al = safeCall(artworkView, "layer");
-    if (al) safeCall(al, "setCornerRadius:", Math.round(artSize * 0.2));
+    if (al) safeCall(al, "setCornerRadius:", UI.artworkCornerRadius);
   }
 
-  const iconSize = 20;
-  const textX = padX + artSize + 12;
-  const textW = Math.max(80, w - textX - padX - iconSize - 8);
-  const titleY = topY + Math.max(2, Math.round((artSize - 40) / 2));
+  const waveSize = UI.waveformSize;
+  const textX = padX + artSize + UI.artworkGap;
+  const textW = Math.max(80, w - textX - padX - waveSize - 10);
+  const blockH = UI.titleHeight + UI.titleArtistGap + UI.artistHeight;
+  const titleY = topY + Math.round((artSize - blockH) / 2);
 
-  if (titleLabel) safeCall(titleLabel, "setFrame:", [textX, titleY, textW, 21]);
-  if (artistLabel) safeCall(artistLabel, "setFrame:", [textX, titleY + 21, textW, 18]);
-  if (statusIconView) safeCall(statusIconView, "setFrame:", [w - padX - iconSize, topY + Math.round((artSize - iconSize) / 2), iconSize, iconSize]);
+  if (titleLabel) safeCall(titleLabel, "setFrame:", [textX, titleY, textW, UI.titleHeight]);
+  if (artistLabel) safeCall(artistLabel, "setFrame:", [textX, titleY + UI.titleHeight + UI.titleArtistGap, textW, UI.artistHeight]);
+  if (statusIconView) {
+    safeCall(statusIconView, "setFrame:", [
+      w - padX - waveSize,
+      topY + Math.round((artSize - waveSize) / 2),
+      waveSize,
+      waveSize
+    ]);
+  }
 
-  // Progress bar row
-  const progY = topY + artSize + Math.max(8, Math.round(h * 0.075));
-  const timeW = 42;
-  const trackX = padX + timeW + 8;
-  const trackW = Math.max(60, w - padX * 2 - timeW * 2 - 16);
-  const trackH = 5;
+  // ---- Row 2: Elapsed time + Thin rounded progress bar + Remaining time ----
+  const topGap = Math.max(8, Math.round(UI.topToMidGap - compact * 0.45));
+  const progRowY = topY + artSize + topGap;
+  const eW = UI.elapsedLabelWidth;
+  const rW = UI.remainingLabelWidth;
+  const trackX = padX + eW + UI.timeBarGap;
+  const trackW = Math.max(60, w - padX * 2 - eW - rW - UI.timeBarGap * 2);
+  const trackH = UI.progressHeight;
+  const trackY = progRowY + (UI.timeLabelHeight - trackH) / 2;
   lastTrackWidth = trackW;
 
-  if (elapsedLabel) safeCall(elapsedLabel, "setFrame:", [padX, progY, timeW, 16]);
-  if (durationLabel) safeCall(durationLabel, "setFrame:", [w - padX - timeW, progY, timeW, 16]);
-  if (progressTrack) safeCall(progressTrack, "setFrame:", [trackX, progY + 5.5, trackW, trackH]);
+  if (elapsedLabel) safeCall(elapsedLabel, "setFrame:", [padX, progRowY, eW, UI.timeLabelHeight]);
+  if (remainingLabel) safeCall(remainingLabel, "setFrame:", [w - padX - rW, progRowY, rW, UI.timeLabelHeight]);
+  if (progressTrack) {
+    safeCall(progressTrack, "setFrame:", [trackX, trackY, trackW, trackH]);
+    const tl = safeCall(progressTrack, "layer");
+    if (tl) safeCall(tl, "setCornerRadius:", trackH / 2);
+  }
   if (progressFill) {
     const ratio = mediaState.duration > 0 ? Math.min(1, Math.max(0, computeLiveElapsed() / mediaState.duration)) : 0;
     const fillW = Math.round(trackW * ratio);
     safeCall(progressFill, "setFrame:", [0, 0, fillW, trackH]);
+    const fl = safeCall(progressFill, "layer");
+    if (fl) safeCall(fl, "setCornerRadius:", trackH / 2);
     lastRenderedFillWidth = fillW;
   }
 
-  // Transport controls row
-  const btnAreaTop = progY + 18;
-  const btnAreaH = Math.max(36, h - btnAreaTop - 8);
-  const btnW = 64;
-  const btnH = Math.min(44, btnAreaH);
-  const btnY = Math.round(btnAreaTop + (btnAreaH - btnH) / 2);
+  // ---- Row 3: Centered Prev / Play-Pause / Next buttons ----
+  const btnAreaTop = progRowY + UI.timeLabelHeight + Math.max(2, UI.midToBottomGap - Math.round(compact * 0.2));
+  const availH = Math.max(36, h - btnAreaTop - Math.max(4, UI.padBottom - Math.round(compact * 0.4)));
+  const btnW = UI.buttonHitWidth;
+  const btnH = Math.min(UI.buttonHitHeight, availH);
+  const btnY = Math.min(h - btnH - 4, Math.round(btnAreaTop + (availH - btnH) / 2));
   const cx = Math.round(w / 2);
-  const spacing = Math.min(82, Math.max(64, Math.round(w * 0.22)));
+  const spacing = Math.min(UI.buttonSpacing, Math.max(60, Math.round(w * 0.21)));
 
   if (prevButton) safeCall(prevButton, "setFrame:", [cx - spacing - Math.round(btnW / 2), btnY, btnW, btnH]);
   if (toggleButton) safeCall(toggleButton, "setFrame:", [cx - Math.round(btnW / 2), btnY, btnW, btnH]);
@@ -1006,23 +1112,34 @@ function layoutCardSubviews(w, h) {
 function applyThemeColors(choice) {
   const primary = makeColor(choice, "primary");
   const secondary = makeColor(choice, "secondary");
-  const tertiary = makeColor(choice, "tertiary");
-  const fill = makeColor(choice, "fill");
-  const artBg = makeColor(choice, "artBg");
+  const timeColor = makeColor(choice, "time");
+  const trackColor = makeColor(choice, "track");
+  const fillColor = makeColor(choice, "fill");
+  const artBg = makeColor(choice, "artPlaceholderBg");
+  const artIconTint = makeColor(choice, "artPlaceholderIcon");
+  const waveColor = makeColor(choice, "waveform");
+  const scrimColor = makeColor(choice, "scrim");
 
+  if (scrimView && scrimColor) safeCall(scrimView, "setBackgroundColor:", scrimColor);
   if (titleLabel && primary) safeCall(titleLabel, "setTextColor:", primary);
   if (artistLabel && secondary) safeCall(artistLabel, "setTextColor:", secondary);
-  if (elapsedLabel && secondary) safeCall(elapsedLabel, "setTextColor:", secondary);
-  if (durationLabel && secondary) safeCall(durationLabel, "setTextColor:", secondary);
-  if (progressTrack && tertiary) safeCall(progressTrack, "setBackgroundColor:", tertiary);
-  if (progressFill && fill) safeCall(progressFill, "setBackgroundColor:", fill);
+  if (elapsedLabel && timeColor) safeCall(elapsedLabel, "setTextColor:", timeColor);
+  if (remainingLabel && timeColor) safeCall(remainingLabel, "setTextColor:", timeColor);
+  if (progressTrack && trackColor) safeCall(progressTrack, "setBackgroundColor:", trackColor);
+  if (progressFill && fillColor) safeCall(progressFill, "setBackgroundColor:", fillColor);
   if (artworkView && artBg) safeCall(artworkView, "setBackgroundColor:", artBg);
-  if (artworkView && secondary) safeCall(artworkView, "setTintColor:", secondary);
-  if (statusIconView && secondary) safeCall(statusIconView, "setTintColor:", secondary);
+  if (artworkView && artIconTint) safeCall(artworkView, "setTintColor:", artIconTint);
+  if (statusIconView && waveColor) safeCall(statusIconView, "setTintColor:", waveColor);
 
-  setButtonSymbol(prevButton, "backward.fill", 21, "⏮", primary);
-  setButtonSymbol(toggleButton, mediaState.isPlaying ? "pause.fill" : "play.fill", 27, mediaState.isPlaying ? "⏸" : "▶", primary);
-  setButtonSymbol(nextButton, "forward.fill", 21, "⏭", primary);
+  setButtonSymbol(prevButton, "backward.fill", UI.sideIconSize, "⏮", primary);
+  setButtonSymbol(
+    toggleButton,
+    mediaState.isPlaying ? "pause.fill" : "play.fill",
+    UI.playPauseIconSize,
+    mediaState.isPlaying ? "⏸" : "▶",
+    primary
+  );
+  setButtonSymbol(nextButton, "forward.fill", UI.sideIconSize, "⏭", primary);
 }
 
 function removeLeftoverCards(parent) {
@@ -1042,7 +1159,7 @@ function buildCard(frame) {
 
   const w = frame[2];
   const h = frame[3];
-  const cornerRadius = Math.min(34, Math.round(h * 0.22));
+  const cornerRadius = prefCornerRadius(h);
   const choice = prefBlurChoice();
   currentBlurChoice = choice;
 
@@ -1058,19 +1175,20 @@ function buildCard(frame) {
 
   const layer = safeCall(card, "layer");
   if (layer) {
+    safeCall(layer, "setMasksToBounds:", true);
     safeCall(layer, "setCornerRadius:", cornerRadius);
     safeCall(layer, "setCornerCurve:", "continuous");
     safe("border", () => {
       const borderColor = makeColor(choice, "border");
       const cgColor = borderColor ? safeCall(borderColor, "CGColor") : null;
       if (cgColor) {
-        safeCall(layer, "setBorderWidth:", 0.5);
+        safeCall(layer, "setBorderWidth:", UI.borderWidth);
         safeCall(layer, "setBorderColor:", cgColor);
       }
     });
   }
 
-  // 1. Blur backdrop (non-interactive so touches go directly to buttons on card)
+  // 1. Blur backdrop + subtle dark glass scrim (non-interactive)
   let bv = null;
   const effect = makeBlurEffect(choice);
   if (effect) bv = safeAllocInit("UIVisualEffectView", "initWithEffect:", effect);
@@ -1080,8 +1198,15 @@ function buildCard(frame) {
     safeCall(bv, "setUserInteractionEnabled:", false);
     safeCall(card, "addSubview:", bv);
   } else if (UIColor) {
-    const fallbackBg = safeCall(UIColor, "colorWithWhite:alpha:", 0.12, 0.78);
+    const fallbackBg = safeCall(UIColor, "colorWithWhite:alpha:", 0.12, 0.82);
     if (fallbackBg) safeCall(card, "setBackgroundColor:", fallbackBg);
+  }
+
+  const scrim = safeAllocInit("UIView", "initWithFrame:", [0, 0, w, h]);
+  if (scrim) {
+    safeCall(scrim, "setAutoresizingMask:", 2 | 16);
+    safeCall(scrim, "setUserInteractionEnabled:", false);
+    safeCall(card, "addSubview:", scrim);
   }
 
   const UIFont = safeClass("UIFont");
@@ -1094,90 +1219,94 @@ function buildCard(frame) {
       safeCall(UIFont, "systemFontOfSize:", size);
   };
 
-  // 2. Artwork view
-  const art = safeAllocInit("UIImageView", "initWithFrame:", [16, 14, 52, 52]);
+  // 2. Artwork view (rounded square with dark gray placeholder + music.note)
+  const art = safeAllocInit("UIImageView", "initWithFrame:", [UI.padX, UI.padTop, UI.artworkSize, UI.artworkSize]);
   if (art) {
     safeCall(art, "setClipsToBounds:", true);
     safeCall(art, "setContentMode:", 4); // Center for placeholder symbol
     safeCall(art, "setUserInteractionEnabled:", false);
     const al = safeCall(art, "layer");
     if (al) {
-      safeCall(al, "setCornerRadius:", 10);
+      safeCall(al, "setMasksToBounds:", true);
+      safeCall(al, "setCornerRadius:", UI.artworkCornerRadius);
       safeCall(al, "setCornerCurve:", "continuous");
     }
-    const placeholderImg = makeSymbolImage("music.note", 22, 5);
+    const placeholderImg = makeSymbolImage("music.note", UI.placeholderSymbolSize, 5);
     if (placeholderImg) safeCall(art, "setImage:", placeholderImg);
     safeCall(card, "addSubview:", art);
   }
 
-  // 3. Title & Artist labels
-  const tLbl = safeAllocInit("UILabel", "initWithFrame:", [80, 18, 220, 21]);
+  // 3. Title (Bold white) & Artist (semi-transparent white)
+  const tLbl = safeAllocInit("UILabel", "initWithFrame:", [0, 0, 200, UI.titleHeight]);
   if (tLbl) {
     safeCall(tLbl, "setText:", "Not Playing");
     safeCall(tLbl, "setNumberOfLines:", 1);
-    safeCall(tLbl, "setLineBreakMode:", 4); // TruncatingTail
+    safeCall(tLbl, "setLineBreakMode:", 4); // NSLineBreakByTruncatingTail
     safeCall(tLbl, "setUserInteractionEnabled:", false);
-    const f = makeFont(15, 0.3, false);
+    const f = makeFont(UI.titleFontSize, UI.titleFontWeight, false);
     if (f) safeCall(tLbl, "setFont:", f);
     safeCall(card, "addSubview:", tLbl);
   }
 
-  const aLbl = safeAllocInit("UILabel", "initWithFrame:", [80, 39, 220, 18]);
+  const aLbl = safeAllocInit("UILabel", "initWithFrame:", [0, 0, 200, UI.artistHeight]);
   if (aLbl) {
     safeCall(aLbl, "setText:", "");
     safeCall(aLbl, "setNumberOfLines:", 1);
-    safeCall(aLbl, "setLineBreakMode:", 4);
+    safeCall(aLbl, "setLineBreakMode:", 4); // NSLineBreakByTruncatingTail
     safeCall(aLbl, "setUserInteractionEnabled:", false);
-    const f = makeFont(13, 0.0, false);
+    const f = makeFont(UI.artistFontSize, UI.artistFontWeight, false);
     if (f) safeCall(aLbl, "setFont:", f);
     safeCall(card, "addSubview:", aLbl);
   }
 
-  // 4. Playing waveform indicator
-  const sIcon = safeAllocInit("UIImageView", "initWithFrame:", [w - 36, 28, 20, 20]);
+  // 4. Right waveform playing indicator
+  const sIcon = safeAllocInit("UIImageView", "initWithFrame:", [0, 0, UI.waveformSize, UI.waveformSize]);
   if (sIcon) {
     safeCall(sIcon, "setContentMode:", 1); // ScaleAspectFit
     safeCall(sIcon, "setUserInteractionEnabled:", false);
-    const wave = makeSymbolImage("waveform", 15, 5);
+    const wave = makeSymbolImage("waveform", UI.waveformSymbolSize, 4);
     if (wave) safeCall(sIcon, "setImage:", wave);
-    safeCall(sIcon, "setAlpha:", 0.35);
+    safeCall(sIcon, "setAlpha:", UI.waveformAlphaPaused);
     safeCall(card, "addSubview:", sIcon);
   }
 
-  // 5. Elapsed / Progress bar / Duration
-  const timeFont = makeFont(11, 0.23, true);
-  const eLbl = safeAllocInit("UILabel", "initWithFrame:", [16, 78, 42, 16]);
+  // 5. Elapsed label + Progress bar + Remaining label (-M:SS)
+  const timeFont = makeFont(UI.timeFontSize, UI.timeFontWeight, true);
+  const eLbl = safeAllocInit("UILabel", "initWithFrame:", [0, 0, UI.elapsedLabelWidth, UI.timeLabelHeight]);
   if (eLbl) {
     safeCall(eLbl, "setText:", "--:--");
-    safeCall(eLbl, "setTextAlignment:", 0);
+    safeCall(eLbl, "setTextAlignment:", 0); // Left
     safeCall(eLbl, "setNumberOfLines:", 1);
     safeCall(eLbl, "setUserInteractionEnabled:", false);
     if (timeFont) safeCall(eLbl, "setFont:", timeFont);
     safeCall(card, "addSubview:", eLbl);
   }
 
-  const dLbl = safeAllocInit("UILabel", "initWithFrame:", [w - 58, 78, 42, 16]);
-  if (dLbl) {
-    safeCall(dLbl, "setText:", "--:--");
-    safeCall(dLbl, "setTextAlignment:", 2);
-    safeCall(dLbl, "setNumberOfLines:", 1);
-    safeCall(dLbl, "setUserInteractionEnabled:", false);
-    if (timeFont) safeCall(dLbl, "setFont:", timeFont);
-    safeCall(card, "addSubview:", dLbl);
+  const rLbl = safeAllocInit("UILabel", "initWithFrame:", [0, 0, UI.remainingLabelWidth, UI.timeLabelHeight]);
+  if (rLbl) {
+    safeCall(rLbl, "setText:", "--:--");
+    safeCall(rLbl, "setTextAlignment:", 2); // Right
+    safeCall(rLbl, "setNumberOfLines:", 1);
+    safeCall(rLbl, "setUserInteractionEnabled:", false);
+    if (timeFont) safeCall(rLbl, "setFont:", timeFont);
+    safeCall(card, "addSubview:", rLbl);
   }
 
-  const track = safeAllocInit("UIView", "initWithFrame:", [66, 83.5, 220, 5]);
+  const track = safeAllocInit("UIView", "initWithFrame:", [0, 0, 200, UI.progressHeight]);
   let fill = null;
   if (track) {
     safeCall(track, "setClipsToBounds:", true);
     safeCall(track, "setUserInteractionEnabled:", false);
     const tl = safeCall(track, "layer");
-    if (tl) safeCall(tl, "setCornerRadius:", 2.5);
-    fill = safeAllocInit("UIView", "initWithFrame:", [0, 0, 0, 5]);
+    if (tl) {
+      safeCall(tl, "setMasksToBounds:", true);
+      safeCall(tl, "setCornerRadius:", UI.progressHeight / 2);
+    }
+    fill = safeAllocInit("UIView", "initWithFrame:", [0, 0, 0, UI.progressHeight]);
     if (fill) {
       safeCall(fill, "setUserInteractionEnabled:", false);
       const fl = safeCall(fill, "layer");
-      if (fl) safeCall(fl, "setCornerRadius:", 2.5);
+      if (fl) safeCall(fl, "setCornerRadius:", UI.progressHeight / 2);
       safeCall(track, "addSubview:", fill);
     }
     safeCall(card, "addSubview:", track);
@@ -1187,7 +1316,8 @@ function buildCard(frame) {
   const UIButton = safeClass("UIButton");
   const makeBtn = (action, tag) => {
     if (!UIButton) return null;
-    const btn = safeCall(UIButton, "buttonWithType:", 0) || safeAllocInit("UIButton", "initWithFrame:", [0, 0, 64, 44]);
+    const btn = safeCall(UIButton, "buttonWithType:", 0) ||
+      safeAllocInit("UIButton", "initWithFrame:", [0, 0, UI.buttonHitWidth, UI.buttonHitHeight]);
     if (!btn) return null;
     safeCall(btn, "setUserInteractionEnabled:", true);
     wireButton(btn, action, tag);
@@ -1196,12 +1326,13 @@ function buildCard(frame) {
   };
 
   blurView = bv;
+  scrimView = scrim;
   artworkView = art;
   titleLabel = tLbl;
   artistLabel = aLbl;
   statusIconView = sIcon;
   elapsedLabel = eLbl;
-  durationLabel = dLbl;
+  remainingLabel = rLbl;
   progressTrack = track;
   progressFill = fill;
   prevButton = makeBtn("prev", BTN_PREV_TAG);
@@ -1211,7 +1342,7 @@ function buildCard(frame) {
   lastRenderedArtworkKey = "";
   lastRenderedPlaying = null;
   lastRenderedElapsedText = "";
-  lastRenderedDurationText = "";
+  lastRenderedRemainingText = "";
   lastRenderedFillWidth = -1;
 
   layoutCardSubviews(w, h);
@@ -1225,22 +1356,23 @@ function renderProgressOnly() {
   safe("renderProgress", () => {
     const hasDur = mediaState.hasTrack && mediaState.duration > 0;
     const elapsed = hasDur ? computeLiveElapsed() : -1;
+    const remaining = hasDur ? Math.max(0, Math.round(mediaState.duration) - Math.floor(elapsed)) : -1;
     const eText = hasDur ? formatTime(elapsed) : "--:--";
-    const dText = hasDur ? formatTime(mediaState.duration) : "--:--";
+    const rText = hasDur ? ("-" + formatTime(remaining)) : "--:--";
 
     if (elapsedLabel && eText !== lastRenderedElapsedText) {
       safeCall(elapsedLabel, "setText:", eText);
       lastRenderedElapsedText = eText;
     }
-    if (durationLabel && dText !== lastRenderedDurationText) {
-      safeCall(durationLabel, "setText:", dText);
-      lastRenderedDurationText = dText;
+    if (remainingLabel && rText !== lastRenderedRemainingText) {
+      safeCall(remainingLabel, "setText:", rText);
+      lastRenderedRemainingText = rText;
     }
     if (progressFill && lastTrackWidth > 0) {
       const ratio = hasDur ? Math.min(1, Math.max(0, elapsed / mediaState.duration)) : 0;
       const fillW = Math.round(lastTrackWidth * ratio);
       if (fillW !== lastRenderedFillWidth) {
-        safeCall(progressFill, "setFrame:", [0, 0, fillW, 5]);
+        safeCall(progressFill, "setFrame:", [0, 0, fillW, UI.progressHeight]);
         lastRenderedFillWidth = fillW;
       }
     }
@@ -1256,23 +1388,21 @@ function renderMediaState(artData) {
     if (titleLabel) safeCall(titleLabel, "setText:", titleText);
     if (artistLabel) safeCall(artistLabel, "setText:", artistText);
 
-    // Update play/pause button and status indicator only when playback state changed
     if (lastRenderedPlaying !== mediaState.isPlaying) {
       lastRenderedPlaying = mediaState.isPlaying;
       const primary = makeColor(currentBlurChoice, "primary");
       setButtonSymbol(
         toggleButton,
         mediaState.isPlaying ? "pause.fill" : "play.fill",
-        27,
+        UI.playPauseIconSize,
         mediaState.isPlaying ? "⏸" : "▶",
         primary
       );
       if (statusIconView) {
-        safeCall(statusIconView, "setAlpha:", mediaState.isPlaying ? 0.9 : 0.3);
+        safeCall(statusIconView, "setAlpha:", mediaState.isPlaying ? UI.waveformAlphaPlaying : UI.waveformAlphaPaused);
       }
     }
 
-    // Update artwork only when artworkKey actually changed (avoids repeated image decoding)
     if (artworkView && mediaState.artworkKey !== lastRenderedArtworkKey) {
       lastRenderedArtworkKey = mediaState.artworkKey;
       let appliedImg = null;
@@ -1281,7 +1411,7 @@ function renderMediaState(artData) {
         const full = UIImage ? safeCall(UIImage, "imageWithData:", artData) : null;
         if (full) {
           appliedImg = (canCall(full, "imageByPreparingThumbnailOfSize:") &&
-            safeCall(full, "imageByPreparingThumbnailOfSize:", [120, 120])) || full;
+            safeCall(full, "imageByPreparingThumbnailOfSize:", [UI.artworkThumbPx, UI.artworkThumbPx])) || full;
         }
       }
       if (appliedImg) {
@@ -1289,7 +1419,7 @@ function renderMediaState(artData) {
         safeCall(artworkView, "setImage:", appliedImg);
       } else {
         safeCall(artworkView, "setContentMode:", 4); // Center
-        const placeholderImg = makeSymbolImage("music.note", 22, 5);
+        const placeholderImg = makeSymbolImage("music.note", UI.placeholderSymbolSize, 5);
         safeCall(artworkView, "setImage:", placeholderImg);
       }
     }
@@ -1310,12 +1440,13 @@ function detach(reason) {
     if (parentView) removeLeftoverCards(parentView);
     cardView = null;
     blurView = null;
+    scrimView = null;
     artworkView = null;
     titleLabel = null;
     artistLabel = null;
     statusIconView = null;
     elapsedLabel = null;
-    durationLabel = null;
+    remainingLabel = null;
     progressTrack = null;
     progressFill = null;
     prevButton = null;
@@ -1399,7 +1530,7 @@ function updateLayoutAndStyle(force) {
       const frame = computeCardFrame(parentView);
       if (frame) {
         safeCall(cardView, "setFrame:", frame);
-        const cornerRadius = Math.min(34, Math.round(frame[3] * 0.22));
+        const cornerRadius = prefCornerRadius(frame[3]);
         const layer = safeCall(cardView, "layer");
         if (layer) safeCall(layer, "setCornerRadius:", cornerRadius);
         layoutCardSubviews(frame[2], frame[3]);
@@ -1452,13 +1583,10 @@ if (!attach("start")) {
 }
 
 // Low-frequency maintenance heartbeat (6s).
-// Does minimal work when Home Screen is hidden/locked and only falls back to syncing media
-// every 12s (playing) or 18s (paused/idle) since notifications handle instant changes.
 every(6, () => {
   if (!active) return;
   heartbeatCounter++;
 
-  // If detached, try reattaching
   if (!cardView || !parentView) {
     attach("heartbeat");
     return;

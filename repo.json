@@ -5,12 +5,12 @@
     {
       "id": "com.kzlooo.homenowplaying",
       "name": "HomeNowPlaying",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "author": "kzlOOO",
-      "description": "Displays a Now Playing card with artwork, track info, progress bar, and playback controls in the Home Screen dock area.",
+      "description": "Displays a Now Playing card with artwork, track info, elapsed/remaining progress bar, waveform indicator, and playback controls in the Home Screen dock area.",
       "section": "Home Screen",
-      "file": "packages/com.kzlooo.homenowplaying-0.2.0.json",
-      "sha256": "6e492d39aee7017925ee5bf81bb926fba8e1e96d0b96493ecd1a7f5bc3ec814a"
+      "file": "packages/com.kzlooo.homenowplaying-0.3.0.json",
+      "sha256": "490618b7a3e0dfa1e9b6e3f48906af9166daf99848e8b788fae3c8f03b5da963"
     }
   ]
 }
