@@ -1,10 +1,10 @@
 {
   "id": "com.kzlooo.homenowplaying",
   "name": "HomeNowPlaying",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "author": "kzlOOO",
   "section": "Home Screen",
-  "description": "Liquid Glass Now Playing card on Home Screen Page 1 with multi-API track controls, real-time/organic keyframe 6-bar equalizer, and auto-hide.",
+  "description": "Liquid Glass Now Playing card on Home Screen Page 1 with crash-safe playback controls, organic 6-bar equalizer, and auto-hide.",
   "prefs": [
     {
       "key": "cardHeight",
@@ -65,7 +65,7 @@
     },
     {
       "key": "note1",
-      "title": "v0.4.2: Multi-API prev/next track control fixes and real-time MediaControls / organic keyframe 6-bar equalizer.",
+      "title": "v0.4.3: Crash-safe idle Play/Prev/Next guards, removed risky private MediaControls/C calls, and step-by-step button diagnostics.",
       "kind": "note"
     }
   ]
