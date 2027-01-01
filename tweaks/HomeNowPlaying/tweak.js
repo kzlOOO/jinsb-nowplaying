@@ -1,13 +1,15 @@
-// HomeNowPlaying (v0.4.3) for jinsb
+// HomeNowPlaying (v0.4.4) for jinsb
 // Target: iPhone 17 Pro / iOS 27.2.1 (SpringBoard Home Screen Page 1 dock area)
-// Liquid Glass / Apple Music inspired Now Playing card:
-//   - Attached directly to SBRootFolderView for guaranteed button hit-testing
-//   - Crash-safe SBMediaController-only playback controls with idle/Not-Playing guards & step logs
-//   - Safe GPU CABasicAnimation 6-bar equalizer with organic phrase variation (no private MediaControls)
+// Native iOS 27 Liquid Glass Now Playing card:
+//   - Attached directly to SBRootFolderView for guaranteed button & scrub bar hit-testing
+//   - Native UIGlassEffect -> MTMaterialView -> UIBlurEffect backdrop with subtle top-only specular highlight
+//   - Multi-tier track skip (SBMediaController internal cmd -> MediaRemote -> MPMusicPlayerController) + idle guard
+//   - Interactive tap & drag scrubbable progress bar with live expansion animation & safe seek
+//   - Safe GPU CABasicAnimation 6-bar equalizer with organic phrase variation
 //   - Zero per-frame scroll hooks + flicker-free cached visibility + configurable Auto-Hide
 // Compatible with both resident mode (resident.js) and bridge mode (Script.m).
 
-const VERSION = "0.4.3";
+const VERSION = "0.4.4";
 const TAG = 0x484E50;          // "HNP" (4738640)
 const BTN_PREV_TAG = 0x484E51;
 const BTN_TOGGLE_TAG = 0x484E52;
@@ -31,18 +33,19 @@ const UI = {
   minCornerRadius: 18,
   maxCornerRadius: 40,
 
-  // Glass depth, ambient artwork bleed, directional specular rim & card shadow
-  darkScrimAlpha: 0.08,        // subtle darkening without turning into a heavy black slab
-  ambientArtworkAlpha: 0.17,   // diffused artwork glow behind ultra-thin blur (0.12..0.18)
+  // Glass depth, ambient artwork bleed, top-edge-only specular highlight & soft card shadow
+  darkScrimAlpha: 0.03,        // ultra-light scrim on UIBlurEffect fallback only (0.0 on UIGlassEffect/MTMaterialView)
+  ambientArtworkAlpha: 0.11,   // delicate diffused artwork glow behind glass without muddying wallpaper
   ambientThumbPx: 24,          // tiny blurred-on-upscale thumbnail (zero CPU filter cost)
-  rimWidth: 0.65,              // pt (0.5..0.75 delicate glass edge highlight)
-  rimTopAlphaDark: 0.34,
-  rimUpperMidAlphaDark: 0.13,
-  rimLowerMidAlphaDark: 0.04,
-  rimBottomAlphaDark: 0.02,
-  rimFallbackAlpha: 0.14,
-  cardShadowOpacity: 0.28,
-  cardShadowRadius: 18,
+  rimWidth: 0.5,               // pt (delicate 0.5pt top-edge glass sheen)
+  rimTopAlphaDark: 0.36,
+  rimTopAlphaGlass: 0.18,      // subtler when UIGlassEffect already draws native refraction
+  rimUpperMidAlphaDark: 0.09,
+  rimLowerMidAlphaDark: 0.0,   // zero border on sides/bottom (eliminates uniform box outline)
+  rimBottomAlphaDark: 0.0,
+  topHighlightFallbackAlpha: 0.24,
+  cardShadowOpacity: 0.22,
+  cardShadowRadius: 20,
   cardShadowOffsetY: 8,
 
   // Inner padding & vertical rhythm
@@ -57,18 +60,18 @@ const UI = {
   artworkCornerRadius: 14,     // concentric continuous curve (12..14pt)
   artworkGap: 14,
   artworkThumbPx: 174,         // @3x thumbnail target for 58pt
-  artworkShadowOpacity: 0.30,  // soft depth shadow behind artwork (0.25..0.35)
+  artworkShadowOpacity: 0.26,  // soft depth shadow behind artwork
   artworkShadowRadius: 8,
   artworkShadowOffsetY: 4,
   placeholderSymbolSize: 23,
 
   titleFontSize: 16.5,         // SF Pro Semibold 16..17pt
   titleFontWeight: 0.3,        // UIFontWeightSemibold
-  titleAlpha: 0.95,
+  titleAlpha: 0.92,
   titleHeight: 21,
   artistFontSize: 14.5,        // SF Pro Regular 14..15pt
   artistFontWeight: 0.0,       // UIFontWeightRegular
-  artistAlpha: 0.60,
+  artistAlpha: 0.58,
   artistHeight: 19,
   titleArtistGap: 2.5,         // tight Apple typography spacing (2..3pt)
 
@@ -80,8 +83,8 @@ const UI = {
   eqBarGap: 2.0,
   eqHeight: 18,
   eqDotHeight: 2.6,            // subtle dot height when paused
-  eqAlphaPlaying: 0.72,        // refined translucent presence (0.65..0.75)
-  eqAlphaPaused: 0.24,
+  eqAlphaPlaying: 0.72,        // refined translucent vibrancy presence
+  eqAlphaPaused: 0.22,
   eqPauseAnimDuration: 0.22,
   eqBarsSpec: [
     // Band 0 (sub-bass, left outer): warm low pulses
@@ -98,26 +101,31 @@ const UI = {
     { minH: 2.6, maxH: 10.0, restH: 6.0,  baseDuration: 0.31, phase: 0.23 }
   ],
 
-  // Middle row: vibrancy capsule progress bar + restrained monospaced time labels
+  // Middle row: interactive vibrancy capsule progress bar + restrained monospaced time labels
   timeFontSize: 11.5,          // 11..12pt monospacedDigit Semibold
   timeFontWeight: 0.3,         // UIFontWeightSemibold
-  timeAlpha: 0.55,
+  timeAlpha: 0.52,
   timeLabelHeight: 15,
   elapsedLabelWidth: 38,
   remainingLabelWidth: 44,     // extra room for leading "-"
   timeBarGap: 7,               // tight cohesion with bar
-  progressHeight: 6.5,         // 6..7pt full rounded capsule
-  progressTrackAlpha: 0.18,    // translucent glass track
-  progressFillAlpha: 0.72,     // vibrancy fill (0.65..0.75)
+  progressHeight: 6.0,         // slim resting capsule
+  progressScrubHeight: 9.5,    // expanded capsule while scrubbing (native Apple Music feel)
+  progressHitHeight: 30,       // generous transparent vertical hit zone (28..32pt)
+  progressHitPadX: 8,          // generous horizontal hit forgiveness on bar edges
+  progressTrackAlpha: 0.16,    // delicate frosted vibrancy groove
+  progressFillAlpha: 0.68,     // translucent vibrancy fill at rest
+  progressFillScrubAlpha: 0.90,// brightened fill while actively scrubbing
+  progressScrubAnimDuration: 0.14,
 
-  // Bottom row: hierarchical transport controls + spring press physics
-  buttonHitWidth: 72,
-  buttonHitHeight: 48,
-  buttonSpacing: 82,           // center-to-center distance from hero button
-  playPauseIconSize: 34,       // hero center button
-  playPauseAlpha: 0.95,
-  sideIconSize: 24,            // refined subordinate prev/next buttons
-  sideButtonAlpha: 0.90,
+  // Bottom row: tighter Apple-proportioned transport controls + spring press physics
+  buttonHitWidth: 58,
+  buttonHitHeight: 46,
+  buttonSpacing: 62,           // tighter centered spacing (Apple Lock Screen / Music proportion)
+  playPauseIconSize: 32,       // clear hero centerpiece
+  playPauseAlpha: 0.92,
+  sideIconSize: 21,            // refined subordinate prev/next size (~0.65x of hero)
+  sideButtonAlpha: 0.78,
   buttonSymbolWeight: 6,       // UIImageSymbolWeightSemibold
   buttonPressScale: 0.85,      // tactile press scale (0.85 -> 1.0 spring)
   buttonPressDownDuration: 0.08,
@@ -130,13 +138,15 @@ const UI = {
 };
 
 const BLUR_STYLES = {
-  "Dark Ultra Thin": 16, // UIBlurEffectStyleSystemUltraThinMaterialDark (Liquid Glass default)
-  "Dark Thin": 17,       // UIBlurEffectStyleSystemThinMaterialDark
-  "System Material": 8,  // UIBlurEffectStyleSystemMaterial
-  "Light Thin": 12       // UIBlurEffectStyleSystemThinMaterialLight
+  "Liquid Glass": 16,       // UIGlassEffect(Regular) -> MTMaterialView -> Dark Ultra Thin
+  "Liquid Glass Clear": 16, // UIGlassEffect(Clear) -> MTMaterialView -> Dark Ultra Thin
+  "Dark Ultra Thin": 16,    // Legacy default -> UIGlassEffect(Regular) -> MTMaterialView -> Dark Ultra Thin
+  "Dark Thin": 17,          // UIBlurEffectStyleSystemThinMaterialDark
+  "System Material": 8,     // UIBlurEffectStyleSystemMaterial
+  "Light Thin": 12          // UIBlurEffectStyleSystemThinMaterialLight
 };
 
-// MediaRemote info dictionary keys
+// MediaRemote info dictionary keys & command constants
 const MR_TITLE = "kMRMediaRemoteNowPlayingInfoTitle";
 const MR_ARTIST = "kMRMediaRemoteNowPlayingInfoArtist";
 const MR_ALBUM = "kMRMediaRemoteNowPlayingInfoAlbum";
@@ -146,6 +156,11 @@ const MR_DURATION = "kMRMediaRemoteNowPlayingInfoDuration";
 const MR_ELAPSED = "kMRMediaRemoteNowPlayingInfoElapsedTime";
 const MR_TIMESTAMP = "kMRMediaRemoteNowPlayingInfoTimestamp";
 const MR_RATE = "kMRMediaRemoteNowPlayingInfoPlaybackRate";
+const MR_CMD_TOGGLE = 2;             // kMRTogglePlayPause
+const MR_CMD_NEXT = 4;               // kMRNextTrack
+const MR_CMD_PREV = 5;               // kMRPreviousTrack
+const MR_CMD_CHANGE_POSITION = 24;   // kMRChangePlaybackPositionCommand
+const MR_OPT_PLAYBACK_POSITION = "kMRMediaRemoteOptionPlaybackPosition";
 
 let active = true;
 let rootFolderView = null;   // SBRootFolderView (Home Screen root container)
@@ -154,11 +169,13 @@ let parentView = null;       // direct superview of cardView (SBRootFolderView)
 let page1X = 0;              // Page 1 horizontal origin inside homeScrollView
 let cardView = null;         // outer shadow host (clipsToBounds = false)
 let glassBody = null;        // inner clipped continuous-curve glass surface
-let ambientArtView = null;   // diffused artwork color bleed behind blur
-let blurView = null;
+let ambientArtView = null;   // diffused artwork color bleed behind glass
+let blurView = null;         // active backdrop view (UIVisualEffectView or MTMaterialView)
+let activeMaterialKind = "none";
 let scrimView = null;
-let rimGradientLayer = null; // directional top-to-bottom specular glass rim
+let rimGradientLayer = null; // top-edge-only specular glass highlight
 let rimMaskLayer = null;     // continuous-curve hairline border mask
+let topHighlightView = null; // 0.5pt top-only highlight fallback (never a 4-sided box)
 let artworkShadowView = null;
 let artworkView = null;
 let titleLabel = null;
@@ -172,8 +189,14 @@ let eqPhraseTick = 0;
 let mcControlsProbed = false;
 let elapsedLabel = null;
 let remainingLabel = null;
+let progressHitView = null;  // 30pt tall interactive touch target for tap & drag scrubbing
 let progressTrack = null;
 let progressFill = null;
+let scrubPressGesture = null;
+let scrubTapGesture = null;
+let isScrubbing = false;
+let scrubRatio = 0;
+let scrubHoldUntilMs = 0;
 let prevButton = null;
 let toggleButton = null;
 let nextButton = null;
@@ -181,6 +204,7 @@ let nextButton = null;
 let lastParentBounds = null;
 let currentBlurChoice = "";
 let lastTrackWidth = 0;
+let lastTrackY = 0;
 
 // Visibility / overlay tracking (Page 1 only, cached to prevent flicker)
 let isCardVisible = true;
@@ -206,9 +230,10 @@ let bridgeBtnHookInstalled = false;
 let darwinStops = [];
 let displayOff = false;
 
-// MediaRemote C API bridge (read-only metadata fallback in resident mode; NO unsafe C command sends)
+// MediaRemote C API bridge (already-loaded symbols only; NO dlopen, strictly guarded by active session)
 let mrTools = null;
 let mrHasGetInfo = false;
+let mrHasSendCmd = false;
 let mrMainQueue = 0n;
 let mrCallbackBlock = null;
 let mrInFlight = false;
@@ -349,8 +374,8 @@ function prefNumber(key, min, max, fallback) {
 function prefBlurChoice() {
   return safe("pref:blurStyle", () => {
     const raw = pref("blurStyle");
-    return (typeof raw === "string" && raw in BLUR_STYLES) ? raw : "Dark Ultra Thin";
-  }, "Dark Ultra Thin");
+    return (typeof raw === "string" && raw in BLUR_STYLES) ? raw : "Liquid Glass";
+  }, "Liquid Glass");
 }
 
 function prefCornerRadius(cardH) {
@@ -967,7 +992,7 @@ function syncProgressTimerState() {
   syncEqualizerState(active && mediaState.hasTrack && mediaState.isPlaying && visible);
 }
 
-// ---------------- MediaRemote C bridge setup (read-only info fallback only) ----------------
+// ---------------- MediaRemote C bridge setup (already-loaded symbols only; no dlopen) ----------------
 function initMediaRemoteBridge() {
   safe("initMediaRemote", () => {
     if (typeof __jinsb === "undefined" || !__jinsb || !__jinsb.tools) return;
@@ -976,7 +1001,10 @@ function initMediaRemoteBridge() {
     mrTools = tools;
 
     let hasGet = false;
+    let hasSend = false;
     try { hasGet = !!tools.F("MRMediaRemoteGetNowPlayingInfo"); } catch (e) {}
+    try { hasSend = !!tools.F("MRMediaRemoteSendCommand"); } catch (e) {}
+    mrHasSendCmd = hasSend;
 
     if (hasGet && typeof tools.block === "function") {
       try {
@@ -1080,6 +1108,9 @@ function applyMediaInfo(info, apiName, mcHint) {
 
     const hasTrack = !!(title || artist || artBytes > 0 || duration > 0 || (mcHint && mcHint.hasTrack));
     const effectiveRate = Number.isFinite(rateRaw) ? rateRaw : (playing ? 1 : 0);
+    const sameTrack = hasTrack && title === mediaState.title && artist === mediaState.artist;
+    const holdSeekPos = !isScrubbing && sameTrack && Date.now() < scrubHoldUntilMs;
+    if (!sameTrack) scrubHoldUntilMs = 0;
 
     mediaState.api = apiName;
     mediaState.hasTrack = hasTrack;
@@ -1087,8 +1118,10 @@ function applyMediaInfo(info, apiName, mcHint) {
     mediaState.title = title;
     mediaState.artist = artist;
     mediaState.duration = duration;
-    mediaState.elapsedBase = elapsedRaw;
-    mediaState.timestampSec = timestampSec > 0 ? timestampSec : (Date.now() / 1000);
+    if (!holdSeekPos) {
+      mediaState.elapsedBase = elapsedRaw;
+      mediaState.timestampSec = timestampSec > 0 ? timestampSec : (Date.now() / 1000);
+    }
     mediaState.playbackRate = effectiveRate;
     mediaState.hasArtwork = artBytes > 0;
     mediaState.artworkBytes = artBytes;
@@ -1270,22 +1303,143 @@ function probeMediaControlSelectorsOnce() {
   mcControlsProbed = true;
   safe("probeMediaControls", () => {
     const mc = getMediaController();
-    const candidates = [
+    const sbCandidates = [
       "togglePlayPauseForEventSource:",
       "togglePlayPause",
+      "_sendMediaCommand:options:",
+      "_sendMediaCommand:options:eventSource:",
+      "_sendMediaCommand:",
       "playForEventSource:",
       "pauseForEventSource:",
       "changeTrack:eventSource:",
-      "changeTrack:eventSource:isLongPress:",
-      "changeTrack:",
       "nowPlayingApplication",
       "hasTrack",
       "isPlaying",
       "isPaused"
     ];
-    const sbHits = mc ? candidates.filter(s => canCall(mc, s)) : [];
-    log("Media control probes: SBMediaController[" + (sbHits.length ? sbHits.join(",") : "none") + "]");
+    const sbHits = mc ? sbCandidates.filter(s => canCall(mc, s)) : [];
+
+    const mrInfo = [];
+    const MRReq = safeClass("MRNowPlayingRequest");
+    if (MRReq) {
+      const clsSels = [
+        "sendCommand:options:",
+        "sendCommand:toDestination:options:appOptions:queue:completion:"
+      ].filter(s => canCall(MRReq, s));
+      const instSels = [
+        "sendCommand:options:",
+        "sendCommand:options:queue:completion:",
+        "sendCommand:options:appOptions:queue:completion:"
+      ].filter(s => canCall(MRReq, "instancesRespondToSelector:") && !!safeCall(MRReq, "instancesRespondToSelector:", s));
+      mrInfo.push("MRNowPlayingRequest(cls:[" + clsSels.join(",") + "],inst:[" + instSels.join(",") + "])");
+    }
+    for (const cname of ["MRCommand", "MRNowPlayingController", "MRMediaRemoteService"]) {
+      if (safeClass(cname)) mrInfo.push(cname);
+    }
+
+    const MP = safeClass("MPMusicPlayerController");
+    const mpPlayer = (MP && canCall(MP, "systemMusicPlayer")) ? safeCall(MP, "systemMusicPlayer") : null;
+    const mpHits = mpPlayer
+      ? ["skipToNextItem", "skipToPreviousItem", "setCurrentPlaybackTime:"].filter(s => canCall(mpPlayer, s))
+      : [];
+
+    log("Media control probes: SBMediaController[" + (sbHits.length ? sbHits.join(",") : "none") + "]" +
+      " | MediaRemoteC[sendCmd=" + (mrHasSendCmd ? "yes" : "no") + ",getInfo=" + (mrHasGetInfo ? "yes" : "no") + "]" +
+      " | MediaRemoteObjC[" + (mrInfo.length ? mrInfo.join(",") : "none") + "]" +
+      " | MPMusicPlayerController[" + (mpHits.length ? mpHits.join(",") : "none") + "]");
   });
+}
+
+function hasLiveMediaSession(mc) {
+  const canCheckLive = !!(mc && (canCall(mc, "hasTrack") || canCall(mc, "nowPlayingApplication") || canCall(mc, "_nowPlayingInfo")));
+  const sbHasTrack = (mc && canCall(mc, "hasTrack")) ? !!safeCall(mc, "hasTrack") : false;
+  const sbIsPlaying = (mc && canCall(mc, "isPlaying")) ? !!safeCall(mc, "isPlaying") : false;
+  const nowPlayingApp = (mc && canCall(mc, "nowPlayingApplication")) ? safeCall(mc, "nowPlayingApplication") : null;
+  const sbHasInfo = (mc && canCall(mc, "_nowPlayingInfo")) ? infoHasAnyData(safeCall(mc, "_nowPlayingInfo")) : false;
+  const hasActiveSession = canCheckLive
+    ? !!(sbHasTrack || sbIsPlaying || nowPlayingApp || sbHasInfo)
+    : !!mediaState.hasTrack;
+  const summary = "sbHasTrack=" + sbHasTrack +
+    " sbIsPlaying=" + sbIsPlaying +
+    " nowPlayingApp=" + (nowPlayingApp ? classNameOf(nowPlayingApp) : "nil") +
+    " sbHasInfo=" + sbHasInfo +
+    " cachedHasTrack=" + mediaState.hasTrack;
+  return { hasActiveSession, sbHasTrack, sbIsPlaying, nowPlayingApp, sbHasInfo, summary };
+}
+
+function sendMediaRemoteCommand(mc, cmdCode, optionsDict, attempts) {
+  // Tier 1: SBMediaController internal command dispatch
+  if (mc) {
+    if (canCall(mc, "_sendMediaCommand:options:")) {
+      const res = safeCall(mc, "_sendMediaCommand:options:", cmdCode, optionsDict || null);
+      attempts.push("SBMediaController._sendMediaCommand:options:(" + cmdCode + ")->" + String(res));
+      if (res === true || res === 1 || res === undefined) {
+        return { ok: true, winner: "SBMediaController._sendMediaCommand:options:" };
+      }
+    } else {
+      attempts.push("SBMediaController._sendMediaCommand:options:=no");
+    }
+
+    if (canCall(mc, "_sendMediaCommand:options:eventSource:")) {
+      const res = safeCall(mc, "_sendMediaCommand:options:eventSource:", cmdCode, optionsDict || null, 0);
+      attempts.push("SBMediaController._sendMediaCommand:options:eventSource:(" + cmdCode + ")->" + String(res));
+      if (res === true || res === 1 || res === undefined) {
+        return { ok: true, winner: "SBMediaController._sendMediaCommand:options:eventSource:" };
+      }
+    }
+
+    if (!optionsDict && canCall(mc, "_sendMediaCommand:")) {
+      const res = safeCall(mc, "_sendMediaCommand:", cmdCode);
+      attempts.push("SBMediaController._sendMediaCommand:(" + cmdCode + ")->" + String(res));
+      if (res === true || res === 1 || res === undefined) {
+        return { ok: true, winner: "SBMediaController._sendMediaCommand:" };
+      }
+    }
+  }
+
+  // Tier 2a: MediaRemote Objective-C MRNowPlayingRequest (safe synchronous 2-arg selector if exposed)
+  const MRReq = safeClass("MRNowPlayingRequest");
+  if (MRReq && canCall(MRReq, "sendCommand:options:")) {
+    const res = safeCall(MRReq, "sendCommand:options:", cmdCode, optionsDict || null);
+    attempts.push("MRNowPlayingRequest+sendCommand:options:(" + cmdCode + ")->" + String(res));
+    if (res === true || res === 1 || res === undefined) {
+      return { ok: true, winner: "MRNowPlayingRequest.sendCommand:options:" };
+    }
+  }
+
+  // Tier 2b: MediaRemote C API MRMediaRemoteSendCommand (only when already loaded & active session confirmed)
+  if (mrHasSendCmd && mrTools && typeof mrTools.C === "function") {
+    try {
+      let optsPtr = 0n;
+      let keptDict = null;
+      if (optionsDict) {
+        if (typeof mrTools.keep !== "function" || typeof mrTools.unwrap !== "function") {
+          attempts.push("MRMediaRemoteSendCommand(" + cmdCode + ")=no-keep-helper");
+          return { ok: false, winner: "" };
+        }
+        keptDict = mrTools.keep(mrTools.unwrap(optionsDict));
+        if (!keptDict || !keptDict.p || keptDict.p === 0n) {
+          attempts.push("MRMediaRemoteSendCommand(" + cmdCode + ")=null-options-ptr");
+          return { ok: false, winner: "" };
+        }
+        optsPtr = keptDict.p;
+      }
+      const raw = mrTools.C("MRMediaRemoteSendCommand", BigInt(cmdCode), optsPtr);
+      // Keep invocation alive until after C call completes
+      if (keptDict && keptDict.inv === null) { /* keep reference */ }
+      const ok = Number(raw & 0xffn) !== 0;
+      attempts.push("MRMediaRemoteSendCommand(" + cmdCode + (optionsDict ? ",opts" : ",0") + ")->" + (ok ? "1" : "0"));
+      if (ok) {
+        return { ok: true, winner: "MediaRemote.MRMediaRemoteSendCommand(" + cmdCode + ")" };
+      }
+    } catch (e) {
+      attempts.push("MRMediaRemoteSendCommand(" + cmdCode + ")=ERR:" + e);
+    }
+  } else {
+    attempts.push("MRMediaRemoteSendCommand=unavailable");
+  }
+
+  return { ok: false, winner: "" };
 }
 
 function sendPlaybackCommand(action) {
@@ -1298,29 +1452,12 @@ function sendPlaybackCommand(action) {
     else if (action === "next") springButtonRelease(nextButton);
 
     const mc = getMediaController();
-    if (!mc) {
-      log("[BTN 2/5] Aborted: SBMediaController unavailable");
-      return;
-    }
-
-    const canCheckLive = canCall(mc, "hasTrack") || canCall(mc, "nowPlayingApplication") || canCall(mc, "_nowPlayingInfo");
-    const sbHasTrack = canCall(mc, "hasTrack") ? !!safeCall(mc, "hasTrack") : false;
-    const sbIsPlaying = canCall(mc, "isPlaying") ? !!safeCall(mc, "isPlaying") : false;
-    const nowPlayingApp = canCall(mc, "nowPlayingApplication") ? safeCall(mc, "nowPlayingApplication") : null;
-    const sbHasInfo = canCall(mc, "_nowPlayingInfo") ? infoHasAnyData(safeCall(mc, "_nowPlayingInfo")) : false;
-    const hasActiveSession = canCheckLive
-      ? !!(sbHasTrack || sbIsPlaying || nowPlayingApp || sbHasInfo)
-      : !!mediaState.hasTrack;
-
-    log("[BTN 2/5] Pre-command state [" + action + "]: sbHasTrack=" + sbHasTrack +
-      " sbIsPlaying=" + sbIsPlaying +
-      " nowPlayingApp=" + (nowPlayingApp ? classNameOf(nowPlayingApp) : "nil") +
-      " sbHasInfo=" + sbHasInfo +
-      " cachedHasTrack=" + mediaState.hasTrack);
+    const session = hasLiveMediaSession(mc);
+    log("[BTN 2/5] Pre-command state [" + action + "]: " + session.summary);
 
     // Crash-prevention guard: when no active media app or track exists ("Not Playing"),
-    // skip sending risky SpringBoard media commands so SpringBoard never crashes on nil client state.
-    if (!hasActiveSession) {
+    // skip sending media commands so SpringBoard never crashes on nil client state.
+    if (!session.hasActiveSession) {
       log("[BTN 3/5] Skipped [" + action + "]: no active Now Playing app/track (safe idle guard)");
       log("[BTN 4/5] No command executed");
       log("[BTN 5/5] Done (idle state preserved)");
@@ -1329,48 +1466,56 @@ function sendPlaybackCommand(action) {
 
     const attempts = [];
     let executed = false;
+    let winner = "";
 
     if (action === "toggle") {
-      // Proven crash-free path from v0.3.x - v0.4.1 ONLY (no untested C/private fallthrough)
-      if (canCall(mc, "togglePlayPauseForEventSource:")) {
+      // Proven crash-free path on iOS 27.2.1
+      if (mc && canCall(mc, "togglePlayPauseForEventSource:")) {
         log("[BTN 3/5] Calling SBMediaController.togglePlayPauseForEventSource:(0)");
         const res = safeCall(mc, "togglePlayPauseForEventSource:", 0);
-        attempts.push("togglePlayPauseForEventSource:(0)->" + String(res));
+        attempts.push("SBMediaController.togglePlayPauseForEventSource:(0)->" + String(res));
         executed = true;
-      } else if (canCall(mc, "togglePlayPause")) {
+        winner = "SBMediaController.togglePlayPauseForEventSource:";
+      } else if (mc && canCall(mc, "togglePlayPause")) {
         log("[BTN 3/5] Calling SBMediaController.togglePlayPause");
         const res = safeCall(mc, "togglePlayPause");
-        attempts.push("togglePlayPause->" + String(res));
+        attempts.push("SBMediaController.togglePlayPause->" + String(res));
         executed = true;
+        winner = "SBMediaController.togglePlayPause";
       } else {
-        log("[BTN 3/5] No supported toggle selector on SBMediaController");
+        const mrRes = sendMediaRemoteCommand(mc, MR_CMD_TOGGLE, null, attempts);
+        executed = mrRes.ok;
+        winner = mrRes.winner;
       }
     } else {
-      // Safe SBMediaController-only track skip chain (only reached when active session exists)
-      const dir = action === "prev" ? -1 : 1;
-      const tryTrackSel = (sel, args) => {
-        if (executed) return;
-        if (!canCall(mc, sel)) {
-          attempts.push(sel + "=no");
-          return;
-        }
-        log("[BTN 3/5] Calling SBMediaController." + sel + "(" + args.join(",") + ")");
-        const res = safeCall(mc, sel, ...args);
-        attempts.push(sel + "(" + args.join(",") + ")->" + String(res));
-        if (res === true || res === 1 || res === undefined) {
+      // Track skip (prev/next): bypass unreliable changeTrack:eventSource:
+      // Priority 1: SBMediaController internal _sendMediaCommand:options: / _sendMediaCommand:
+      // Priority 2: MediaRemote (MRNowPlayingRequest / MRMediaRemoteSendCommand)
+      // Priority 3: MPMusicPlayerController.systemMusicPlayer fallback
+      const cmdCode = action === "prev" ? MR_CMD_PREV : MR_CMD_NEXT;
+      log("[BTN 3/5] Dispatching track skip [" + action + "] (kMR=" + cmdCode + ")");
+      const mrRes = sendMediaRemoteCommand(mc, cmdCode, null, attempts);
+      if (mrRes.ok) {
+        executed = true;
+        winner = mrRes.winner;
+      } else {
+        const MP = safeClass("MPMusicPlayerController");
+        const player = (MP && canCall(MP, "systemMusicPlayer")) ? safeCall(MP, "systemMusicPlayer") : null;
+        const mpSel = action === "prev" ? "skipToPreviousItem" : "skipToNextItem";
+        if (player && canCall(player, mpSel)) {
+          safeCall(player, mpSel);
+          attempts.push("MPMusicPlayerController.systemMusicPlayer." + mpSel + "->called");
           executed = true;
+          winner = "MPMusicPlayerController.systemMusicPlayer." + mpSel;
+        } else {
+          attempts.push("MPMusicPlayerController." + mpSel + "=unavailable");
         }
-      };
-
-      tryTrackSel("changeTrack:eventSource:isLongPress:", [dir, 0, false]);
-      tryTrackSel("changeTrack:eventSource:", [dir, 0]);
-      tryTrackSel("changeTrack:eventSource:", [dir, 1]);
-      tryTrackSel("changeTrack:eventSource:", [dir, 2]);
-      tryTrackSel("changeTrack:", [dir]);
+      }
     }
 
-    log("[BTN 4/5] Command finished [" + action + "]: ok=" + executed + " | tried: " +
-      (attempts.length ? attempts.join("; ") : "none"));
+    log("[BTN 4/5] Command finished [" + action + "]: ok=" + executed +
+      (winner ? (" via " + winner) : "") +
+      " | tried: " + (attempts.length ? attempts.join("; ") : "none"));
 
     // Do NOT start equalizer immediately; wait for real SBMediaController state confirmation
     after(0.3, () => {
@@ -1386,6 +1531,73 @@ function sendPlaybackCommand(action) {
   });
 }
 
+function seekToPlaybackPosition(targetSec) {
+  safe("seek", () => {
+    if (!active) return;
+    if (!mediaState.hasTrack || !(mediaState.duration > 0) || !Number.isFinite(targetSec)) {
+      log("[SEEK] Skipped: no active track or invalid duration (hasTrack=" + mediaState.hasTrack + ", dur=" + mediaState.duration + ")");
+      return;
+    }
+
+    const mc = getMediaController();
+    const session = hasLiveMediaSession(mc);
+    if (!session.hasActiveSession) {
+      log("[SEEK] Skipped: no active Now Playing session (" + session.summary + ")");
+      return;
+    }
+
+    const clamped = Math.min(mediaState.duration, Math.max(0, targetSec));
+    const pct = Math.round((clamped / mediaState.duration) * 100);
+    const attempts = [];
+    let executed = false;
+    let winner = "";
+
+    const NSDict = safeClass("NSDictionary");
+    const posNum = makeNSNumber(clamped);
+    const optsDict = (NSDict && posNum && canCall(NSDict, "dictionaryWithObject:forKey:"))
+      ? safeCall(NSDict, "dictionaryWithObject:forKey:", posNum, MR_OPT_PLAYBACK_POSITION)
+      : null;
+
+    if (optsDict) {
+      const mrRes = sendMediaRemoteCommand(mc, MR_CMD_CHANGE_POSITION, optsDict, attempts);
+      if (mrRes.ok) {
+        executed = true;
+        winner = mrRes.winner;
+      }
+    } else {
+      attempts.push("optionsDict=unavailable");
+    }
+
+    if (!executed) {
+      const MP = safeClass("MPMusicPlayerController");
+      const player = (MP && canCall(MP, "systemMusicPlayer")) ? safeCall(MP, "systemMusicPlayer") : null;
+      if (player && canCall(player, "setCurrentPlaybackTime:")) {
+        safeCall(player, "setCurrentPlaybackTime:", clamped);
+        attempts.push("MPMusicPlayerController.setCurrentPlaybackTime:(" + clamped.toFixed(1) + ")->called");
+        executed = true;
+        winner = "MPMusicPlayerController.systemMusicPlayer.setCurrentPlaybackTime:";
+      } else {
+        attempts.push("MPMusicPlayerController.setCurrentPlaybackTime:=unavailable");
+      }
+    }
+
+    log("[SEEK] Target=" + formatTime(clamped) + "/" + formatTime(mediaState.duration) + " (" + pct + "%) ok=" + executed +
+      (winner ? (" via " + winner) : "") +
+      " | tried: " + (attempts.length ? attempts.join("; ") : "none"));
+
+    if (executed) {
+      mediaState.elapsedBase = clamped;
+      mediaState.timestampSec = Date.now() / 1000;
+      scrubHoldUntilMs = Date.now() + 1400;
+      after(0.45, () => { if (active && !isScrubbing) refreshMedia("seek-fast", true); });
+      after(1.3, () => { if (active && !isScrubbing) refreshMedia("seek-settle", true); });
+    } else {
+      scrubHoldUntilMs = 0;
+      renderProgressOnly();
+    }
+  });
+}
+
 // ---------------- Action target & notifications ----------------
 function ensureActionTarget() {
   if (actionTarget) return actionTarget;
@@ -1397,6 +1609,8 @@ function ensureActionTarget() {
         "hnp_next:": ["v24@0:8@16", () => sendPlaybackCommand("next")],
         "hnp_btnDown:": ["v24@0:8@16", (self, orig, sender) => pressButtonDown(sender)],
         "hnp_btnCancel:": ["v24@0:8@16", (self, orig, sender) => springButtonRelease(sender)],
+        "hnp_scrub:": ["v24@0:8@16", (self, orig, gesture) => handleScrubGesture(gesture)],
+        "hnp_scrubTap:": ["v24@0:8@16", (self, orig, gesture) => handleScrubTap(gesture)],
         "hnp_mediaChanged:": ["v24@0:8@16", () => scheduleMediaRefresh(0.15, "notif")],
         "hnp_scrollEvent:": ["v24@0:8@16", () => {
           if (!active) return;
@@ -1711,7 +1925,12 @@ function isLightStyle(choice) {
 }
 
 function isDarkStyle(choice) {
-  return choice === "Dark Ultra Thin" || choice === "Dark Thin";
+  return choice === "Liquid Glass" || choice === "Liquid Glass Clear" ||
+    choice === "Dark Ultra Thin" || choice === "Dark Thin";
+}
+
+function wantsGlassBackdrop(choice) {
+  return choice === "Liquid Glass" || choice === "Liquid Glass Clear" || choice === "Dark Ultra Thin";
 }
 
 function makeColor(choice, role) {
@@ -1735,16 +1954,19 @@ function makeColor(choice, role) {
     return safeCall(UIColor, "colorWithWhite:alpha:", light ? 0.0 : 1.0, UI.progressTrackAlpha);
   }
   if (role === "fill") {
-    return safeCall(UIColor, "colorWithWhite:alpha:", light ? 0.1 : 1.0, UI.progressFillAlpha);
+    return safeCall(UIColor, "colorWithWhite:alpha:", light ? 0.12 : 1.0, UI.progressFillAlpha);
+  }
+  if (role === "fillScrub") {
+    return safeCall(UIColor, "colorWithWhite:alpha:", light ? 0.06 : 1.0, UI.progressFillScrubAlpha);
   }
   if (role === "artPlaceholderBg") {
-    return safeCall(UIColor, "colorWithWhite:alpha:", light ? 0.1 : 0.22, light ? 0.12 : 0.72);
+    return safeCall(UIColor, "colorWithWhite:alpha:", light ? 0.1 : 0.25, light ? 0.12 : 0.36);
   }
   if (role === "artPlaceholderIcon") {
     return safeCall(UIColor, "colorWithWhite:alpha:", light ? 0.2 : 1.0, 0.50);
   }
   if (role === "waveform") {
-    return safeCall(UIColor, "colorWithWhite:alpha:", light ? 0.1 : 1.0, 0.96);
+    return safeCall(UIColor, "colorWithWhite:alpha:", light ? 0.12 : 1.0, 0.86);
   }
   if (role === "btnHero") {
     if (choice === "System Material") return safeCall(UIColor, "labelColor") || safeCall(UIColor, "whiteColor");
@@ -1755,6 +1977,10 @@ function makeColor(choice, role) {
     return safeCall(UIColor, "colorWithWhite:alpha:", light ? 0.06 : 1.0, UI.sideButtonAlpha);
   }
   if (role === "scrim") {
+    // Keep UIGlassEffect & MTMaterialView crystal clear so wallpaper color shines through natively
+    if (activeMaterialKind === "UIGlassEffect" || activeMaterialKind === "MTMaterialView") {
+      return safeCall(UIColor, "clearColor");
+    }
     return isDarkStyle(choice)
       ? safeCall(UIColor, "colorWithWhite:alpha:", 0.0, UI.darkScrimAlpha)
       : safeCall(UIColor, "clearColor");
@@ -1764,13 +1990,126 @@ function makeColor(choice, role) {
 
 function makeBlurEffect(choice) {
   const UIBlurEffect = safeClass("UIBlurEffect");
-  if (!UIBlurEffect) return null;
+  if (!UIBlurEffect) return { effect: null, styleId: -1 };
   const primary = BLUR_STYLES[choice] !== undefined ? BLUR_STYLES[choice] : 16;
   for (const style of [primary, 16, 17, 8, 2]) {
     const eff = safeCall(UIBlurEffect, "effectWithStyle:", style);
-    if (eff) return eff;
+    if (eff) return { effect: eff, styleId: style };
   }
-  return null;
+  return { effect: null, styleId: -1 };
+}
+
+function configureBackdropLayer(view, w, h, cornerRadius) {
+  if (!view) return;
+  safeCall(view, "setFrame:", [0, 0, w, h]);
+  safeCall(view, "setAutoresizingMask:", 2 | 16);
+  safeCall(view, "setUserInteractionEnabled:", false);
+  safeCall(view, "setClipsToBounds:", true);
+  const layer = safeCall(view, "layer");
+  if (layer) {
+    safeCall(layer, "setMasksToBounds:", true);
+    safeCall(layer, "setCornerRadius:", cornerRadius);
+    safeCall(layer, "setCornerCurve:", "continuous");
+  }
+}
+
+// 3-tier native Liquid Glass backdrop selection:
+//   1. iOS 26/27 UIGlassEffect inside UIVisualEffectView
+//   2. SpringBoard MaterialKit MTMaterialView (Control Center / Lock Screen glass platter)
+//   3. UIBlurEffect (SystemUltraThinMaterialDark / chosen style) fallback
+function createBackdropView(choice, w, h, cornerRadius) {
+  if (wantsGlassBackdrop(choice)) {
+    // Tier 1: iOS 26/27 UIGlassEffect
+    const glassView = safe("UIGlassEffect", () => {
+      const UIGlass = safeClass("UIGlassEffect");
+      if (!UIGlass) return null;
+      const desiredStyle = choice === "Liquid Glass Clear" ? 1 : 0; // 0 = Regular, 1 = Clear
+      let eff = null;
+      let usedStyle = "init";
+      if (canCall(UIGlass, "effectWithStyle:")) {
+        eff = safeCall(UIGlass, "effectWithStyle:", desiredStyle);
+        if (eff) {
+          usedStyle = String(desiredStyle);
+        } else if (desiredStyle !== 0) {
+          eff = safeCall(UIGlass, "effectWithStyle:", 0);
+          if (eff) usedStyle = "0";
+        }
+      }
+      if (!eff) {
+        eff = safeAllocInit("UIGlassEffect", "init");
+      }
+      if (!eff) return null;
+      if (canCall(eff, "setInteractive:")) safeCall(eff, "setInteractive:", false);
+      const bv = safeAllocInit("UIVisualEffectView", "initWithEffect:", eff);
+      if (!bv) return null;
+      configureBackdropLayer(bv, w, h, cornerRadius);
+      log("Material selected: UIGlassEffect (style=" + usedStyle + ", choice=" + choice + ")");
+      return bv;
+    }, null);
+    if (glassView) return { view: glassView, kind: "UIGlassEffect" };
+
+    // Tier 2: SpringBoard MaterialKit MTMaterialView
+    const mtView = safe("MTMaterialView", () => {
+      const MT = safeClass("MTMaterialView");
+      if (!MT) return null;
+      let mv = null;
+      let desc = "";
+      if (canCall(MT, "materialViewWithRecipe:configuration:")) {
+        mv = safeCall(MT, "materialViewWithRecipe:configuration:", 1, 1);
+        desc = "recipe=1,cfg=1";
+      }
+      if (!mv && canCall(MT, "materialViewWithRecipe:options:")) {
+        mv = safeCall(MT, "materialViewWithRecipe:options:", 1, 0);
+        desc = "recipe=1,opts=0";
+      }
+      if (!mv && canCall(MT, "materialViewWithRecipe:")) {
+        mv = safeCall(MT, "materialViewWithRecipe:", 1);
+        desc = "recipe=1";
+      }
+      if (!mv || !isKindOf(mv, "UIView")) return null;
+      if (canCall(mv, "setWeighting:")) safeCall(mv, "setWeighting:", 1.0);
+      configureBackdropLayer(mv, w, h, cornerRadius);
+      log("Material selected: MTMaterialView (" + desc + ", choice=" + choice + ")");
+      return mv;
+    }, null);
+    if (mtView) return { view: mtView, kind: "MTMaterialView" };
+  }
+
+  // Tier 3: UIBlurEffect (SystemUltraThinMaterialDark or explicit style)
+  const blur = makeBlurEffect(choice);
+  if (blur.effect) {
+    const bv = safeAllocInit("UIVisualEffectView", "initWithEffect:", blur.effect);
+    if (bv) {
+      configureBackdropLayer(bv, w, h, cornerRadius);
+      log("Material selected: UIBlurEffect (style=" + blur.styleId + ", choice=" + choice + ")");
+      return { view: bv, kind: "UIBlurEffect" };
+    }
+  }
+
+  log("Material selected: fallback solid translucent (choice=" + choice + ")");
+  return { view: null, kind: "fallback" };
+}
+
+function swapBackdropView(choice, w, h, cornerRadius) {
+  if (!glassBody) return;
+  safe("swapBackdrop", () => {
+    const next = createBackdropView(choice, w, h, cornerRadius);
+    if (blurView) {
+      safeCall(blurView, "removeFromSuperview");
+      blurView = null;
+    }
+    activeMaterialKind = next.kind;
+    if (next.view) {
+      blurView = next.view;
+      if (scrimView && canCall(glassBody, "insertSubview:belowSubview:")) {
+        safeCall(glassBody, "insertSubview:belowSubview:", blurView, scrimView);
+      } else if (ambientArtView && canCall(glassBody, "insertSubview:aboveSubview:")) {
+        safeCall(glassBody, "insertSubview:aboveSubview:", blurView, ambientArtView);
+      } else {
+        safeCall(glassBody, "addSubview:", blurView);
+      }
+    }
+  });
 }
 
 function makeSymbolImage(symbolName, pointSize, weight) {
@@ -1830,14 +2169,17 @@ function applySoftShadow(view, width, height, radius, opacity, blurRadius, offse
   });
 }
 
-// Directional Liquid Glass specular rim:
-// CAGradientLayer (bright top highlight fading to near-zero at bottom) masked by a
-// continuous-curve CALayer border so corner geometry matches glassBody pixel-for-pixel.
+// Top-edge-only delicate Liquid Glass highlight (0.5pt):
+// Catches overhead light strictly along the top arc & fades completely to 0 on sides/bottom.
+// Never falls back to a uniform 4-sided box outline.
 function updateSpecularRim(w, h, cornerRadius, choice) {
   if (!glassBody) return;
   const glassLayer = safeCall(glassBody, "layer");
   if (!glassLayer) return;
+  // Always ensure no flat 4-sided border is drawn on glassBody
+  safeCall(glassLayer, "setBorderWidth:", 0);
 
+  const usingNativeGlass = activeMaterialKind === "UIGlassEffect";
   const builtGradient = safe("specularRim", () => {
     const UIColor = safeClass("UIColor");
     const CAGradient = safeClass("CAGradientLayer");
@@ -1846,16 +2188,18 @@ function updateSpecularRim(w, h, cornerRadius, choice) {
 
     const light = isLightStyle(choice);
     const white = light ? 0.0 : 1.0;
-    const c1 = safeCall(UIColor, "colorWithWhite:alpha:", white, light ? 0.20 : UI.rimTopAlphaDark);
-    const c2 = safeCall(UIColor, "colorWithWhite:alpha:", white, light ? 0.08 : UI.rimUpperMidAlphaDark);
-    const c3 = safeCall(UIColor, "colorWithWhite:alpha:", white, light ? 0.03 : UI.rimLowerMidAlphaDark);
-    const c4 = safeCall(UIColor, "colorWithWhite:alpha:", white, light ? 0.01 : UI.rimBottomAlphaDark);
+    const topA = light ? 0.14 : (usingNativeGlass ? UI.rimTopAlphaGlass : UI.rimTopAlphaDark);
+    const midA = light ? 0.04 : (usingNativeGlass ? 0.04 : UI.rimUpperMidAlphaDark);
+    const c1 = safeCall(UIColor, "colorWithWhite:alpha:", white, topA);
+    const c2 = safeCall(UIColor, "colorWithWhite:alpha:", white, midA);
+    const c3 = safeCall(UIColor, "colorWithWhite:alpha:", white, UI.rimLowerMidAlphaDark);
+    const c4 = safeCall(UIColor, "colorWithWhite:alpha:", white, UI.rimBottomAlphaDark);
     const cg1 = c1 ? safeCall(c1, "CGColor") : null;
     const cg2 = c2 ? safeCall(c2, "CGColor") : null;
     const cg3 = c3 ? safeCall(c3, "CGColor") : null;
     const cg4 = c4 ? safeCall(c4, "CGColor") : null;
 
-    // Ensure CGColor handles are real object/pointer values (not plain JS numbers) before packing into NSArray
+    // Ensure CGColor handles are real object/pointer values before packing into NSArray
     if (!cg1 || !cg2 || !cg3 || !cg4 ||
         typeof cg1 === "number" || typeof cg2 === "number" ||
         typeof cg3 === "number" || typeof cg4 === "number") {
@@ -1867,7 +2211,7 @@ function updateSpecularRim(w, h, cornerRadius, choice) {
       if (!rimGradientLayer) return false;
       safeCall(rimGradientLayer, "setStartPoint:", [0.5, 0.0]);
       safeCall(rimGradientLayer, "setEndPoint:", [0.5, 1.0]);
-      safeCall(rimGradientLayer, "setLocations:", [0.0, 0.26, 0.64, 1.0]);
+      safeCall(rimGradientLayer, "setLocations:", [0.0, 0.14, 0.34, 1.0]);
       safeCall(rimGradientLayer, "setZPosition:", 999);
       safeCall(glassLayer, "addSublayer:", rimGradientLayer);
     }
@@ -1890,21 +2234,30 @@ function updateSpecularRim(w, h, cornerRadius, choice) {
     safeCall(rimGradientLayer, "setColors:", [cg1, cg2, cg3, cg4]);
     safeCall(rimMaskLayer, "setFrame:", [0, 0, w, h]);
     safeCall(rimMaskLayer, "setCornerRadius:", cornerRadius);
-    // Clear any fallback flat border
-    safeCall(glassLayer, "setBorderWidth:", 0);
+    if (topHighlightView) safeCall(topHighlightView, "setHidden:", true);
     return true;
   }, false);
 
   if (!builtGradient) {
-    // Graceful fallback: ultra-subtle hairline border if CAGradientLayer CGColor array is unavailable
-    safe("rimFallback", () => {
+    // Top-edge-only 0.5pt highlight fallback (no side/bottom box border)
+    safe("rimTopFallback", () => {
       const UIColor = safeClass("UIColor");
-      const fc = UIColor ? safeCall(UIColor, "colorWithWhite:alpha:", isLightStyle(choice) ? 0.0 : 1.0, UI.rimFallbackAlpha) : null;
-      const cg = fc ? safeCall(fc, "CGColor") : null;
-      if (cg) {
-        safeCall(glassLayer, "setBorderWidth:", 0.5);
-        safeCall(glassLayer, "setBorderColor:", cg);
+      if (!UIColor) return;
+      if (!topHighlightView) {
+        topHighlightView = safeAllocInit("UIView", "initWithFrame:", [0, 0, w, 0.5]);
+        if (topHighlightView) {
+          safeCall(topHighlightView, "setUserInteractionEnabled:", false);
+          safeCall(glassBody, "addSubview:", topHighlightView);
+        }
       }
+      if (!topHighlightView) return;
+      const inset = Math.round(cornerRadius * 0.72);
+      const lineW = Math.max(20, w - inset * 2);
+      safeCall(topHighlightView, "setFrame:", [inset, 0.5, lineW, UI.rimWidth]);
+      const alpha = isLightStyle(choice) ? 0.12 : (usingNativeGlass ? 0.12 : UI.topHighlightFallbackAlpha);
+      const c = safeCall(UIColor, "colorWithWhite:alpha:", isLightStyle(choice) ? 0.0 : 1.0, alpha);
+      if (c) safeCall(topHighlightView, "setBackgroundColor:", c);
+      safeCall(topHighlightView, "setHidden:", false);
     });
   }
 }
@@ -2091,6 +2444,178 @@ function computeCurrentCardFrame() {
   return computeRootCardRect(rootFolderView);
 }
 
+// ---------------- Interactive Progress Bar Scrubbing (Tap & Drag) ----------------
+function scrubRatioFromGesture(gesture) {
+  if (!gesture || !progressTrack || lastTrackWidth <= 0) return null;
+  const pt = safeCall(gesture, "locationInView:", progressTrack);
+  if (!Array.isArray(pt) || pt.length < 2 || !Number.isFinite(pt[0])) return null;
+  return Math.min(1, Math.max(0, pt[0] / lastTrackWidth));
+}
+
+function setProgressBarExpanded(expanded, animated) {
+  if (!progressTrack || !progressFill || lastTrackWidth <= 0) return;
+  safe("scrubExpand", () => {
+    const targetH = expanded ? UI.progressScrubHeight : UI.progressHeight;
+    const trackY = (UI.progressHitHeight - targetH) / 2;
+    const ratio = expanded
+      ? scrubRatio
+      : (mediaState.hasTrack && mediaState.duration > 0
+          ? Math.min(1, Math.max(0, computeLiveElapsed() / mediaState.duration))
+          : 0);
+    const fillW = Math.round(lastTrackWidth * ratio);
+    const fillColor = makeColor(currentBlurChoice, expanded ? "fillScrub" : "fill");
+
+    const UIV = animated ? safeClass("UIView") : null;
+    const canAnim = !!(UIV && canCall(UIV, "beginAnimations:context:") &&
+      canCall(UIV, "setAnimationDuration:") && canCall(UIV, "commitAnimations"));
+    if (canAnim) {
+      safeCall(UIV, "beginAnimations:context:", null, null);
+      safeCall(UIV, "setAnimationDuration:", UI.progressScrubAnimDuration);
+    }
+
+    safeCall(progressTrack, "setFrame:", [UI.progressHitPadX, trackY, lastTrackWidth, targetH]);
+    const tl = safeCall(progressTrack, "layer");
+    if (tl) safeCall(tl, "setCornerRadius:", targetH / 2);
+
+    safeCall(progressFill, "setFrame:", [0, 0, fillW, targetH]);
+    const fl = safeCall(progressFill, "layer");
+    if (fl) safeCall(fl, "setCornerRadius:", targetH / 2);
+    if (fillColor) safeCall(progressFill, "setBackgroundColor:", fillColor);
+    lastRenderedFillWidth = fillW;
+
+    if (canAnim) safeCall(UIV, "commitAnimations");
+  });
+}
+
+function renderScrubPreview(ratio) {
+  if (!cardView || lastTrackWidth <= 0) return;
+  safe("scrubPreview", () => {
+    const clampedR = Math.min(1, Math.max(0, ratio));
+    const hasDur = mediaState.hasTrack && mediaState.duration > 0;
+    const previewSec = hasDur ? (clampedR * mediaState.duration) : 0;
+    const remaining = hasDur ? Math.max(0, Math.round(mediaState.duration) - Math.floor(previewSec)) : -1;
+    const eText = hasDur ? formatTime(previewSec) : "--:--";
+    const rText = hasDur ? ("-" + formatTime(remaining)) : "--:--";
+
+    if (elapsedLabel && eText !== lastRenderedElapsedText) {
+      safeCall(elapsedLabel, "setText:", eText);
+      lastRenderedElapsedText = eText;
+    }
+    if (remainingLabel && rText !== lastRenderedRemainingText) {
+      safeCall(remainingLabel, "setText:", rText);
+      lastRenderedRemainingText = rText;
+    }
+    if (progressFill) {
+      const h = isScrubbing ? UI.progressScrubHeight : UI.progressHeight;
+      const fillW = Math.round(lastTrackWidth * clampedR);
+      safeCall(progressFill, "setFrame:", [0, 0, fillW, h]);
+      lastRenderedFillWidth = fillW;
+    }
+  });
+}
+
+function handleScrubGesture(gesture) {
+  safe("handleScrub", () => {
+    if (!active || !gesture) return;
+    const state = toSafeNumber(safeCall(gesture, "state"), 0);
+
+    // Safety guard: never scrub or seek when Not Playing or duration <= 0
+    if (!mediaState.hasTrack || !(mediaState.duration > 0)) {
+      if (isScrubbing) {
+        isScrubbing = false;
+        setProgressBarExpanded(false, true);
+      }
+      if (state === 1) {
+        log("[SEEK] Ignored scrub: no active track or duration=0");
+      }
+      return;
+    }
+
+    if (state === 1) { // UIGestureRecognizerStateBegan (fires immediately on touch-down)
+      isScrubbing = true;
+      const r = scrubRatioFromGesture(gesture);
+      if (r !== null) scrubRatio = r;
+      setProgressBarExpanded(true, true);
+      renderScrubPreview(scrubRatio);
+    } else if (state === 2) { // UIGestureRecognizerStateChanged
+      if (!isScrubbing) return;
+      const r = scrubRatioFromGesture(gesture);
+      if (r !== null) {
+        scrubRatio = r;
+        renderScrubPreview(scrubRatio);
+      }
+    } else if (state === 3) { // UIGestureRecognizerStateEnded
+      if (!isScrubbing) return;
+      const r = scrubRatioFromGesture(gesture);
+      if (r !== null) scrubRatio = r;
+      const targetSec = Math.min(mediaState.duration, Math.max(0, scrubRatio * mediaState.duration));
+      // Optimistically hold elapsed position before collapsing bar so there is zero snap-back flicker
+      mediaState.elapsedBase = targetSec;
+      mediaState.timestampSec = Date.now() / 1000;
+      scrubHoldUntilMs = Date.now() + 1400;
+      renderScrubPreview(scrubRatio);
+      isScrubbing = false;
+      setProgressBarExpanded(false, true);
+      seekToPlaybackPosition(targetSec);
+    } else if (state === 4 || state === 5) { // Cancelled / Failed
+      if (isScrubbing) {
+        isScrubbing = false;
+        setProgressBarExpanded(false, true);
+        renderProgressOnly();
+      }
+    }
+  });
+}
+
+function handleScrubTap(gesture) {
+  safe("handleScrubTap", () => {
+    if (!active || !gesture || isScrubbing) return;
+    if (!mediaState.hasTrack || !(mediaState.duration > 0)) {
+      log("[SEEK] Ignored tap: no active track or duration=0");
+      return;
+    }
+    const r = scrubRatioFromGesture(gesture);
+    if (r === null) return;
+    scrubRatio = r;
+    const targetSec = Math.min(mediaState.duration, Math.max(0, r * mediaState.duration));
+    mediaState.elapsedBase = targetSec;
+    mediaState.timestampSec = Date.now() / 1000;
+    scrubHoldUntilMs = Date.now() + 1400;
+    renderScrubPreview(r);
+    seekToPlaybackPosition(targetSec);
+  });
+}
+
+function wireScrubGestures(hitView) {
+  if (!hitView) return;
+  const target = ensureActionTarget();
+  if (!target) {
+    log("WARN: Scrub gestures skipped (no action target available)");
+    return;
+  }
+  safe("wireScrubGestures", () => {
+    // UILongPressGestureRecognizer with minimumPressDuration=0 enters Began immediately on touch-down:
+    // handles BOTH tap-to-jump AND smooth horizontal drag while preventing SBIconScrollView page swipe capture.
+    const lp = safeAllocInit("UILongPressGestureRecognizer", "initWithTarget:action:", target, "hnp_scrub:");
+    if (lp) {
+      safeCall(lp, "setMinimumPressDuration:", 0.0);
+      safeCall(lp, "setAllowableMovement:", 10000.0);
+      safeCall(lp, "setCancelsTouchesInView:", true);
+      safeCall(hitView, "addGestureRecognizer:", lp);
+      scrubPressGesture = lp;
+    }
+    // Backup tap recognizer for ultra-fast taps (only fires if longPress did not begin)
+    const tap = safeAllocInit("UITapGestureRecognizer", "initWithTarget:action:", target, "hnp_scrubTap:");
+    if (tap) {
+      if (lp && canCall(tap, "requireGestureRecognizerToFail:")) {
+        safeCall(tap, "requireGestureRecognizerToFail:", lp);
+      }
+      safeCall(hitView, "addGestureRecognizer:", tap);
+      scrubTapGesture = tap;
+    }
+  });
+}
+
 function layoutCardSubviews(w, h) {
   const padX = UI.padX;
   const delta = h - UI.defaultHeight;
@@ -2106,7 +2631,7 @@ function layoutCardSubviews(w, h) {
     if (gl) safeCall(gl, "setCornerRadius:", cornerRadius);
   }
   if (ambientArtView) safeCall(ambientArtView, "setFrame:", [0, 0, w, h]);
-  if (blurView) safeCall(blurView, "setFrame:", [0, 0, w, h]);
+  if (blurView) configureBackdropLayer(blurView, w, h, cornerRadius);
   if (scrimView) safeCall(scrimView, "setFrame:", [0, 0, w, h]);
   updateSpecularRim(w, h, cornerRadius, currentBlurChoice);
 
@@ -2139,26 +2664,38 @@ function layoutCardSubviews(w, h) {
     ]);
   }
 
-  // ---- Row 2: Compact Elapsed + Vibrancy Capsule Progress Bar + Compact Remaining ----
+  // ---- Row 2: Compact Elapsed + Interactive Vibrancy Progress Bar (30pt hit target) + Compact Remaining ----
   const topGap = Math.max(10, Math.round(UI.topToMidGap + delta * 0.28));
   const progRowY = topY + artSize + topGap;
   const eW = UI.elapsedLabelWidth;
   const rW = UI.remainingLabelWidth;
   const trackX = padX + eW + UI.timeBarGap;
   const trackW = Math.max(60, w - padX * 2 - eW - rW - UI.timeBarGap * 2);
-  const trackH = UI.progressHeight;
-  const trackY = progRowY + (UI.timeLabelHeight - trackH) / 2;
+  const trackH = isScrubbing ? UI.progressScrubHeight : UI.progressHeight;
+  const trackCenterY = progRowY + UI.timeLabelHeight / 2;
   lastTrackWidth = trackW;
+  lastTrackY = trackCenterY;
 
   if (elapsedLabel) safeCall(elapsedLabel, "setFrame:", [padX, progRowY, eW, UI.timeLabelHeight]);
   if (remainingLabel) safeCall(remainingLabel, "setFrame:", [w - padX - rW, progRowY, rW, UI.timeLabelHeight]);
+  if (progressHitView) {
+    safeCall(progressHitView, "setFrame:", [
+      trackX - UI.progressHitPadX,
+      Math.round(trackCenterY - UI.progressHitHeight / 2),
+      trackW + UI.progressHitPadX * 2,
+      UI.progressHitHeight
+    ]);
+  }
   if (progressTrack) {
-    safeCall(progressTrack, "setFrame:", [trackX, trackY, trackW, trackH]);
+    const innerY = (UI.progressHitHeight - trackH) / 2;
+    safeCall(progressTrack, "setFrame:", [UI.progressHitPadX, innerY, trackW, trackH]);
     const tl = safeCall(progressTrack, "layer");
     if (tl) safeCall(tl, "setCornerRadius:", trackH / 2);
   }
   if (progressFill) {
-    const ratio = mediaState.duration > 0 ? Math.min(1, Math.max(0, computeLiveElapsed() / mediaState.duration)) : 0;
+    const ratio = isScrubbing
+      ? scrubRatio
+      : (mediaState.duration > 0 ? Math.min(1, Math.max(0, computeLiveElapsed() / mediaState.duration)) : 0);
     const fillW = Math.round(trackW * ratio);
     safeCall(progressFill, "setFrame:", [0, 0, fillW, trackH]);
     const fl = safeCall(progressFill, "layer");
@@ -2166,7 +2703,7 @@ function layoutCardSubviews(w, h) {
     lastRenderedFillWidth = fillW;
   }
 
-  // ---- Row 3: Hierarchical Centered Transport Controls ----
+  // ---- Row 3: Tighter Apple-Proportioned Centered Transport Controls ----
   const midGap = Math.max(4, Math.round(UI.midToBottomGap + delta * 0.22));
   const btnAreaTop = progRowY + UI.timeLabelHeight + midGap;
   const padBottom = Math.max(6, Math.round(UI.padBottom + delta * 0.12));
@@ -2175,7 +2712,7 @@ function layoutCardSubviews(w, h) {
   const btnH = Math.min(UI.buttonHitHeight, availH);
   const btnY = Math.min(h - btnH - 6, Math.round(btnAreaTop + (availH - btnH) / 2));
   const cx = Math.round(w / 2);
-  const spacing = Math.min(UI.buttonSpacing, Math.max(66, Math.round(w * 0.22)));
+  const spacing = Math.min(UI.buttonSpacing, Math.max(52, Math.round(w * 0.175)));
 
   if (prevButton) safeCall(prevButton, "setFrame:", [cx - spacing - Math.round(btnW / 2), btnY, btnW, btnH]);
   if (toggleButton) safeCall(toggleButton, "setFrame:", [cx - Math.round(btnW / 2), btnY, btnW, btnH]);
@@ -2196,13 +2733,17 @@ function applyThemeColors(choice) {
   const btnSideColor = makeColor(choice, "btnSide");
 
   if (scrimView && scrimColor) safeCall(scrimView, "setBackgroundColor:", scrimColor);
-  if (ambientArtView) safeCall(ambientArtView, "setAlpha:", isLightStyle(choice) ? 0.10 : UI.ambientArtworkAlpha);
+  if (ambientArtView) {
+    const ambAlpha = isLightStyle(choice) ? 0.08 : (activeMaterialKind === "UIGlassEffect" ? 0.09 : UI.ambientArtworkAlpha);
+    safeCall(ambientArtView, "setAlpha:", ambAlpha);
+  }
   if (titleLabel && titleColor) safeCall(titleLabel, "setTextColor:", titleColor);
   if (artistLabel && artistColor) safeCall(artistLabel, "setTextColor:", artistColor);
   if (elapsedLabel && timeColor) safeCall(elapsedLabel, "setTextColor:", timeColor);
   if (remainingLabel && timeColor) safeCall(remainingLabel, "setTextColor:", timeColor);
   if (progressTrack && trackColor) safeCall(progressTrack, "setBackgroundColor:", trackColor);
-  if (progressFill && fillColor) safeCall(progressFill, "setBackgroundColor:", fillColor);
+  const activeFillColor = isScrubbing ? makeColor(choice, "fillScrub") : fillColor;
+  if (progressFill && activeFillColor) safeCall(progressFill, "setBackgroundColor:", activeFillColor);
   if (artworkView && artBg) safeCall(artworkView, "setBackgroundColor:", artBg);
   if (artworkView && artIconTint) safeCall(artworkView, "setTintColor:", artIconTint);
   if (waveColor) {
@@ -2281,17 +2822,14 @@ function buildCard(frame) {
     safeCall(body, "addSubview:", amb);
   }
 
-  // 1b. Ultra-thin dark blur backdrop (non-interactive)
-  let bv = null;
-  const effect = makeBlurEffect(choice);
-  if (effect) bv = safeAllocInit("UIVisualEffectView", "initWithEffect:", effect);
+  // 1b. Native Liquid Glass backdrop: UIGlassEffect -> MTMaterialView -> UIBlurEffect
+  const backdrop = createBackdropView(choice, w, h, cornerRadius);
+  const bv = backdrop.view;
+  activeMaterialKind = backdrop.kind;
   if (bv) {
-    safeCall(bv, "setFrame:", [0, 0, w, h]);
-    safeCall(bv, "setAutoresizingMask:", 2 | 16);
-    safeCall(bv, "setUserInteractionEnabled:", false);
     safeCall(body, "addSubview:", bv);
   } else if (UIColor) {
-    const fallbackBg = safeCall(UIColor, "colorWithWhite:alpha:", 0.12, 0.78);
+    const fallbackBg = safeCall(UIColor, "colorWithWhite:alpha:", 0.14, 0.56);
     if (fallbackBg) safeCall(body, "setBackgroundColor:", fallbackBg);
   }
 
@@ -2409,24 +2947,34 @@ function buildCard(frame) {
     safeCall(body, "addSubview:", rLbl);
   }
 
-  const track = safeAllocInit("UIView", "initWithFrame:", [0, 0, 200, UI.progressHeight]);
+  const hitView = safeAllocInit("UIView", "initWithFrame:", [0, 0, 200, UI.progressHitHeight]);
+  let track = null;
   let fill = null;
-  if (track) {
-    safeCall(track, "setClipsToBounds:", true);
-    safeCall(track, "setUserInteractionEnabled:", false);
-    const tl = safeCall(track, "layer");
-    if (tl) {
-      safeCall(tl, "setMasksToBounds:", true);
-      safeCall(tl, "setCornerRadius:", UI.progressHeight / 2);
+  if (hitView) {
+    safeCall(hitView, "setClipsToBounds:", false);
+    safeCall(hitView, "setUserInteractionEnabled:", true);
+    if (clearColor) safeCall(hitView, "setBackgroundColor:", clearColor);
+    wireScrubGestures(hitView);
+
+    track = safeAllocInit("UIView", "initWithFrame:", [UI.progressHitPadX, (UI.progressHitHeight - UI.progressHeight) / 2, 200, UI.progressHeight]);
+    if (track) {
+      safeCall(track, "setClipsToBounds:", true);
+      safeCall(track, "setUserInteractionEnabled:", false);
+      const tl = safeCall(track, "layer");
+      if (tl) {
+        safeCall(tl, "setMasksToBounds:", true);
+        safeCall(tl, "setCornerRadius:", UI.progressHeight / 2);
+      }
+      fill = safeAllocInit("UIView", "initWithFrame:", [0, 0, 0, UI.progressHeight]);
+      if (fill) {
+        safeCall(fill, "setUserInteractionEnabled:", false);
+        const fl = safeCall(fill, "layer");
+        if (fl) safeCall(fl, "setCornerRadius:", UI.progressHeight / 2);
+        safeCall(track, "addSubview:", fill);
+      }
+      safeCall(hitView, "addSubview:", track);
     }
-    fill = safeAllocInit("UIView", "initWithFrame:", [0, 0, 0, UI.progressHeight]);
-    if (fill) {
-      safeCall(fill, "setUserInteractionEnabled:", false);
-      const fl = safeCall(fill, "layer");
-      if (fl) safeCall(fl, "setCornerRadius:", UI.progressHeight / 2);
-      safeCall(track, "addSubview:", fill);
-    }
-    safeCall(body, "addSubview:", track);
+    safeCall(body, "addSubview:", hitView);
   }
 
   // 6. Transport buttons (Prev / Hero Play-Pause / Next)
@@ -2449,6 +2997,7 @@ function buildCard(frame) {
   scrimView = scrim;
   rimGradientLayer = null;
   rimMaskLayer = null;
+  topHighlightView = null;
   artworkShadowView = artShadow;
   artworkView = art;
   titleLabel = tLbl;
@@ -2458,8 +3007,12 @@ function buildCard(frame) {
   eqAnimating = false;
   elapsedLabel = eLbl;
   remainingLabel = rLbl;
+  progressHitView = hitView;
   progressTrack = track;
   progressFill = fill;
+  isScrubbing = false;
+  scrubRatio = 0;
+  scrubHoldUntilMs = 0;
   prevButton = makeBtn("prev", BTN_PREV_TAG);
   toggleButton = makeBtn("toggle", BTN_TOGGLE_TAG);
   nextButton = makeBtn("next", BTN_NEXT_TAG);
@@ -2477,7 +3030,8 @@ function buildCard(frame) {
 
 // ---------------- UI Rendering ----------------
 function renderProgressOnly() {
-  if (!cardView) return;
+  // Never overwrite user's live scrub preview while dragging
+  if (!cardView || isScrubbing) return;
   safe("renderProgress", () => {
     const hasDur = mediaState.hasTrack && mediaState.duration > 0;
     const elapsed = hasDur ? computeLiveElapsed() : -1;
@@ -2576,9 +3130,11 @@ function detach(reason) {
     glassBody = null;
     ambientArtView = null;
     blurView = null;
+    activeMaterialKind = "none";
     scrimView = null;
     rimGradientLayer = null;
     rimMaskLayer = null;
+    topHighlightView = null;
     artworkShadowView = null;
     artworkView = null;
     titleLabel = null;
@@ -2590,8 +3146,14 @@ function detach(reason) {
     eqAppliedTrackKey = "";
     elapsedLabel = null;
     remainingLabel = null;
+    progressHitView = null;
     progressTrack = null;
     progressFill = null;
+    scrubPressGesture = null;
+    scrubTapGesture = null;
+    isScrubbing = false;
+    scrubRatio = 0;
+    scrubHoldUntilMs = 0;
     prevButton = null;
     toggleButton = null;
     nextButton = null;
@@ -2694,9 +3256,13 @@ function updateLayoutAndStyle(force) {
     const styleChanged = choice !== currentBlurChoice;
     if (styleChanged) currentBlurChoice = choice;
 
+    let frame = null;
     if (force || boundsChanged || styleChanged) {
-      const frame = computeCurrentCardFrame();
+      frame = computeCurrentCardFrame();
       if (frame) {
+        if (styleChanged) {
+          swapBackdropView(choice, frame[2], frame[3], prefCornerRadius(frame[3]));
+        }
         safeCall(cardView, "setFrame:", frame);
         layoutCardSubviews(frame[2], frame[3]);
         lastParentBounds = b;
@@ -2704,10 +3270,6 @@ function updateLayoutAndStyle(force) {
     }
 
     if (force || styleChanged) {
-      if (blurView) {
-        const eff = makeBlurEffect(choice);
-        if (eff) safeCall(blurView, "setEffect:", eff);
-      }
       applyThemeColors(choice);
     }
 
@@ -2732,7 +3294,8 @@ const modeLabel = (typeof newClass === "function") ? "resident" : "bridge";
 log("Starting HomeNowPlaying v" + VERSION + " [" + modeLabel + "] on " +
   (device ? (device.model + " iOS " + device.system + " (" + device.width + "x" + device.height + " @" + device.scale + "x)") : "unknown device") +
   " | APIs: SBMediaController=" + (mcProbe ? "yes" : "no") +
-  ", MRGetInfo=" + (mrHasGetInfo ? "yes" : "no"));
+  ", MRGetInfo=" + (mrHasGetInfo ? "yes" : "no") +
+  ", MRSendCmd=" + (mrHasSendCmd ? "yes" : "no"));
 
 if (!attach("start")) {
   after(1.5, () => {
