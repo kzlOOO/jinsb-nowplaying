@@ -1,15 +1,15 @@
-// HomeNowPlaying (v0.4.7) for jinsb
+// HomeNowPlaying (v0.4.8) for jinsb
 // Target: iPhone 17 Pro / iOS 27.2.1 (SpringBoard Home Screen Page 1 dock area)
 // Native iOS 27 Liquid Glass Now Playing card:
 //   - Attached directly to SBRootFolderView for guaranteed button & scrub bar hit-testing
-//   - Ultra-clear UIGlassEffect -> MTMaterialView -> UIBlurEffect backdrop with allowsGroupOpacity & unified rim
-//   - Flicker-free alpha-only visibility transitions (never hidden=true) + predictive Page 1 return
-//   - Multi-tier track skip (SBMediaController internal cmd -> MediaRemote -> MPMusicPlayerController) + idle guard
-//   - Interactive tap & drag scrubbable progress bar with live expansion animation & safe seek
-//   - Dynamic 120Hz GPU CAKeyframeAnimation 6-bar equalizer (24pt base bars, scale.y 0.18..1.00, 6 coprime cycles)
+//   - Decoupled page/overlay (isPageHidden) & auto-hide (isIdleHidden) visibility with 0.5s heartbeat cooldown
+//   - Pure UIGlassEffect (zero duplicate custom rim/shadow) with MTMaterialView / UIBlurEffect fallbacks
+//   - Zero periodic card/glass/border redraws; transform-safe bounds+center geometry updates
+//   - Calm, never-resetting 120Hz GPU 6-bar equalizer (16pt max, 2.0-2.9s cycles, staggered wave offsets)
+//   - Multi-tier track skip (SBMediaController / MediaRemote / MPMusicPlayerController) + interactive seek bar
 // Compatible with both resident mode (resident.js) and bridge mode (Script.m).
 
-const VERSION = "0.4.7";
+const VERSION = "0.4.8";
 const TAG = 0x484E50;          // "HNP" (4738640)
 const BTN_PREV_TAG = 0x484E51;
 const BTN_TOGGLE_TAG = 0x484E52;
@@ -78,55 +78,55 @@ const UI = {
   artistHeight: 19,
   titleArtistGap: 2.5,         // tight Apple typography spacing (2..3pt)
 
-  // Dynamic 120Hz GPU 6-bar Equalizer (top-right, 26pt tall container, clipsToBounds = false)
-  // Native CAKeyframeAnimation("transform.scale.y") on 24pt base capsule bars (scale 0.18..1.00 -> ~4pt..24pt)
-  // with 6 mutually coprime cycles and irregular 10-11 step energy curves (0% JS CPU while playing).
+  // Calm, native-style 120Hz GPU 6-bar Equalizer (16pt max height, 2.5pt rounded capsules)
+  // 4-5 smooth easeInEaseOut keyframes with 2.0-2.9s cycles, restrained band amplitudes, and staggered offsets.
+  // Strictly guarded by isWaveformAnimating so periodic 1s updates NEVER reset or touch running animations.
   eqBarCount: 6,
-  eqBarWidth: 2.8,             // crisp 2.5..3pt rounded capsule bar
-  eqBarGap: 2.4,
-  eqHeight: 26,                // generous 26..28pt container height
-  eqBaseHeight: 24,            // 22..24pt full-height base capsule scaled symmetrically via anchorPoint (0.5, 0.5)
-  eqPausedScaleY: 0.14,        // ~3.36pt resting dot when paused
-  eqPlayingRestScaleY: 0.55,   // mid-height model transform while playing
-  eqAlphaPlaying: 0.80,        // lively translucent vibrancy presence
+  eqBarWidth: 2.5,
+  eqBarGap: 2.2,
+  eqHeight: 18,
+  eqBaseHeight: 16,            // 16pt max bar height scaled symmetrically via anchorPoint (0.5, 0.5)
+  eqPausedScaleY: 0.18,        // ~2.9pt resting dot when paused
+  eqPlayingRestScaleY: 0.42,   // calm mid-height model transform while playing
+  eqAlphaPlaying: 0.74,        // translucent vibrancy presence
   eqAlphaPaused: 0.24,
-  eqPauseAnimDuration: 0.20,
+  eqPauseAnimDuration: 0.22,
   eqBarsSpec: [
-    // Bar 0 (left outer, bass slam): 0.67s
+    // Bar 0 (left outer): 0.20..0.42, 2.30s keyframe / 1.35s basic half-cycle
     {
-      duration: 0.67, phase: 0.08,
-      values: [0.20, 0.78, 0.24, 0.92, 0.30, 0.58, 0.86, 0.18, 0.64, 0.20],
-      times:  [0.00, 0.11, 0.22, 0.35, 0.46, 0.58, 0.70, 0.81, 0.91, 1.00]
+      minScale: 0.20, maxScale: 0.42, duration: 2.30, basicDuration: 1.35, timeOffset: 0.00,
+      values: [0.22, 0.42, 0.20, 0.36, 0.22],
+      times:  [0.00, 0.28, 0.55, 0.80, 1.00]
     },
-    // Bar 1 (low-mid bounce): 0.83s
+    // Bar 1 (left mid): 0.24..0.60, 2.70s keyframe / 1.55s basic half-cycle
     {
-      duration: 0.83, phase: 0.21,
-      values: [0.26, 0.96, 0.32, 0.68, 0.18, 0.90, 0.44, 0.84, 0.22, 0.74, 0.26],
-      times:  [0.00, 0.09, 0.19, 0.29, 0.40, 0.51, 0.61, 0.72, 0.82, 0.91, 1.00]
+      minScale: 0.24, maxScale: 0.60, duration: 2.70, basicDuration: 1.55, timeOffset: 0.55,
+      values: [0.26, 0.58, 0.24, 0.52, 0.26],
+      times:  [0.00, 0.26, 0.54, 0.79, 1.00]
     },
-    // Bar 2 (center-left hero, widest jump): 0.59s
+    // Bar 2 (center-left): 0.28..0.78, 2.90s keyframe / 1.70s basic half-cycle
     {
-      duration: 0.59, phase: 0.11,
-      values: [0.30, 1.00, 0.22, 0.88, 0.42, 0.98, 0.18, 0.76, 0.52, 0.30],
-      times:  [0.00, 0.10, 0.21, 0.33, 0.45, 0.56, 0.68, 0.79, 0.90, 1.00]
+      minScale: 0.28, maxScale: 0.78, duration: 2.90, basicDuration: 1.70, timeOffset: 1.15,
+      values: [0.30, 0.78, 0.28, 0.64, 0.30],
+      times:  [0.00, 0.25, 0.52, 0.78, 1.00]
     },
-    // Bar 3 (center-right hero, crisp punch): 0.91s
+    // Bar 3 (center-right): 0.28..0.78, 2.00s keyframe / 1.15s basic half-cycle
     {
-      duration: 0.91, phase: 0.37,
-      values: [0.22, 0.84, 0.98, 0.20, 0.72, 0.36, 1.00, 0.28, 0.90, 0.18, 0.22],
-      times:  [0.00, 0.08, 0.18, 0.30, 0.41, 0.50, 0.62, 0.73, 0.84, 0.93, 1.00]
+      minScale: 0.28, maxScale: 0.78, duration: 2.00, basicDuration: 1.15, timeOffset: 1.70,
+      values: [0.32, 0.74, 0.28, 0.68, 0.32],
+      times:  [0.00, 0.27, 0.56, 0.82, 1.00]
     },
-    // Bar 4 (upper-mid shimmer): 0.73s
+    // Bar 4 (right mid): 0.24..0.60, 2.50s keyframe / 1.45s basic half-cycle
     {
-      duration: 0.73, phase: 0.17,
-      values: [0.24, 0.72, 0.18, 0.94, 0.38, 0.82, 0.20, 0.90, 0.46, 0.24],
-      times:  [0.00, 0.12, 0.23, 0.36, 0.48, 0.60, 0.71, 0.82, 0.92, 1.00]
+      minScale: 0.24, maxScale: 0.60, duration: 2.50, basicDuration: 1.45, timeOffset: 0.85,
+      values: [0.24, 0.60, 0.28, 0.50, 0.24],
+      times:  [0.00, 0.24, 0.53, 0.77, 1.00]
     },
-    // Bar 5 (right outer, hi-hat sparkle): 0.61s
+    // Bar 5 (right outer): 0.20..0.42, 2.10s keyframe / 1.25s basic half-cycle
     {
-      duration: 0.61, phase: 0.29,
-      values: [0.18, 0.86, 0.22, 0.56, 0.88, 0.18, 0.74, 0.30, 0.80, 0.18],
-      times:  [0.00, 0.10, 0.20, 0.32, 0.45, 0.57, 0.69, 0.80, 0.91, 1.00]
+      minScale: 0.20, maxScale: 0.42, duration: 2.10, basicDuration: 1.25, timeOffset: 1.45,
+      values: [0.20, 0.40, 0.24, 0.42, 0.20],
+      times:  [0.00, 0.29, 0.58, 0.81, 1.00]
     }
   ],
 
@@ -214,7 +214,7 @@ let titleLabel = null;
 let artistLabel = null;
 let eqContainer = null;
 let eqBars = [];
-let eqAnimating = false;
+let isWaveformAnimating = false;
 let eqTrackSeed = 0;
 let eqAppliedTrackKey = "";
 let mcControlsProbed = false;
@@ -237,9 +237,12 @@ let currentBlurChoice = "";
 let lastTrackWidth = 0;
 let lastTrackY = 0;
 
-// Visibility / overlay tracking (Page 1 only, cached to prevent flicker)
+// Visibility / overlay tracking (strictly decoupled: page/overlay vs idle auto-hide)
 let isCardVisible = true;
-let lastVisibilityLogKey = "";
+let isPageHidden = false;
+let isIdleHidden = false;
+let lastPageHiddenReason = "home-page1";
+let lastPageHookMs = 0;
 let isHomeDragging = false;
 let homeDragToken = 0;
 let predictiveShowUntilMs = 0;
@@ -262,7 +265,6 @@ let detectedProbesLogged = false;
 
 // Auto-Hide when paused / idle
 let pausedSinceMs = 0;
-let autoHidden = false;
 let autoHideTimerToken = 0;
 
 // Event / target / bridge handles
@@ -304,6 +306,8 @@ const mediaState = {
   artworkKey: ""
 };
 let lastLoggedSignature = "";
+let lastRenderedTitle = null;
+let lastRenderedArtist = null;
 let lastRenderedArtworkKey = "";
 let lastRenderedPlaying = null;
 let lastRenderedElapsedText = "";
@@ -848,30 +852,32 @@ function evaluateHomePage1State() {
   }, { visible: true, reason: "eval-fallback" });
 }
 
-// Auto-Hide manager: hides card after `autoHideMinutes` of pause/idle; resets & shows immediately on play.
+// Auto-Hide manager: ONLY updates isIdleHidden — NEVER evaluates page/Today/Library/Folder state!
 function updateAutoHideState(trigger, animated) {
   safe("autoHide", () => {
     const mins = prefNumber("autoHideMinutes", 0, 30, UI.defaultAutoHideMinutes);
 
     if (mediaState.isPlaying) {
-      const wasAutoHidden = autoHidden;
+      const wasIdleHidden = isIdleHidden;
       pausedSinceMs = 0;
       autoHideTimerToken++;
-      autoHidden = false;
-      if (wasAutoHidden) {
+      isIdleHidden = false;
+      if (wasIdleHidden) {
         log("Auto-hide cleared: playback resumed");
       }
-      applyCardPageVisibility(trigger || "play-resume", animated !== false);
+      applyCardVisibility(trigger || "play-resume", "play-resume", animated !== false);
+      syncProgressTimerState();
       return;
     }
 
     if (mins <= 0) {
       autoHideTimerToken++;
-      if (autoHidden) {
-        autoHidden = false;
+      if (isIdleHidden) {
+        isIdleHidden = false;
         log("Auto-hide disabled (0 min): restoring card");
       }
-      applyCardPageVisibility(trigger || "autoHide-off", animated !== false);
+      applyCardVisibility(trigger || "autoHide-off", "autoHide-off", animated !== false);
+      syncProgressTimerState();
       return;
     }
 
@@ -883,45 +889,38 @@ function updateAutoHideState(trigger, animated) {
     const elapsedMs = Date.now() - pausedSinceMs;
     if (elapsedMs >= timeoutMs) {
       autoHideTimerToken++;
-      if (!autoHidden) {
-        autoHidden = true;
+      if (!isIdleHidden) {
+        isIdleHidden = true;
         log("Auto-hide triggered after " + mins + " min paused/idle");
       }
-      applyCardPageVisibility(trigger || "autoHide-timeout", animated !== false);
+      applyCardVisibility(trigger || "autoHide-timeout", "autoHide:paused", animated !== false);
     } else {
-      autoHidden = false;
+      isIdleHidden = false;
       const token = ++autoHideTimerToken;
       const waitSec = Math.max(0.5, (timeoutMs - elapsedMs) / 1000);
       after(waitSec, () => {
         if (!active || token !== autoHideTimerToken) return;
         updateAutoHideState("autoHide-timer", true);
       });
-      applyCardPageVisibility(trigger || "autoHide-armed", animated !== false);
+      applyCardVisibility(trigger || "autoHide-armed", "autoHide-armed", animated !== false);
     }
+    syncProgressTimerState();
   });
 }
 
-// Flicker-free visibility controller: strictly caches isCardVisible and NEVER touches alpha/frame
-// unless visibility state actually transitions.
-function applyCardPageVisibility(trigger, animated) {
+// Unified visibility applier: combines decoupled isPageHidden & isIdleHidden.
+// Strictly caches isCardVisible and NEVER touches alpha, frame, hidden, or z-order unless state transitions.
+function applyCardVisibility(trigger, reason, animated) {
   if (!cardView) return;
   safe("applyVisibility", () => {
-    const pageState = evaluateHomePage1State();
-    const shouldShow = active && pageState.visible && !autoHidden;
-    const reason = !pageState.visible ? pageState.reason : (autoHidden ? "autoHide:paused" : "home-page1");
-    const logKey = (shouldShow ? "SHOW" : "HIDE") + "|" + reason;
+    const shouldShow = active && !isPageHidden && !isIdleHidden;
+    if (shouldShow === isCardVisible) return;
 
-    if (logKey !== lastVisibilityLogKey) {
-      lastVisibilityLogKey = logKey;
-      log("Visibility -> " + (shouldShow ? "VISIBLE" : "HIDDEN") +
-        " [reason=" + reason + ", trigger=" + trigger + "]");
-    }
-
-    // Strict cache check: if visible state did not change, do NOT touch alpha, frame, or animations!
-    if (shouldShow === isCardVisible) {
-      syncProgressTimerState();
-      return;
-    }
+    const effReason = isPageHidden
+      ? (lastPageHiddenReason || reason || "page-hidden")
+      : (isIdleHidden ? "autoHide:paused" : (reason || "home-page1"));
+    log("Visibility -> " + (shouldShow ? "VISIBLE" : "HIDDEN") +
+      " [reason=" + effReason + ", trigger=" + trigger + "]");
 
     isCardVisible = shouldShow;
     safeCall(cardView, "setUserInteractionEnabled:", shouldShow);
@@ -943,17 +942,27 @@ function applyCardPageVisibility(trigger, animated) {
     safeCall(cardView, "setAlpha:", shouldShow ? 1.0 : 0.0);
     if (canAnim) safeCall(UIV, "commitAnimations");
 
-    if (shouldShow && parentView) {
-      const subs = safeCall(parentView, "subviews");
-      if (Array.isArray(subs) && subs.length > 0) {
-        const lastSub = subs[subs.length - 1];
-        if (!lastSub || safeCall(lastSub, "tag") !== TAG) {
-          safeCall(parentView, "bringSubviewToFront:", cardView);
-        }
-      }
+    syncProgressTimerState();
+  });
+}
+
+// Page/overlay visibility evaluator: ONLY called by scroll/page/overlay/folder hooks (and heartbeat after 0.5s cooldown).
+function applyCardPageVisibility(trigger, animated) {
+  if (!cardView) return;
+  safe("applyPageVisibility", () => {
+    const now = Date.now();
+    // 0.5s cooldown: never allow heartbeat to override a recent page/overlay hook mid-transition
+    if (trigger === "heartbeat" && (now - lastPageHookMs) < 500) {
+      return;
+    }
+    if (trigger !== "heartbeat") {
+      lastPageHookMs = now;
     }
 
-    syncProgressTimerState();
+    const pageState = evaluateHomePage1State();
+    isPageHidden = !pageState.visible;
+    lastPageHiddenReason = pageState.reason;
+    applyCardVisibility(trigger, pageState.reason, animated);
   });
 }
 
@@ -1185,8 +1194,6 @@ function isHomeScreenVisible() {
   if (!active || displayOff || !cardView || !parentView || !isCardVisible) return false;
   return safe("visibility", () => {
     if (safeCall(cardView, "isHidden")) return false;
-    const cAlpha = safeCall(cardView, "alpha");
-    if (typeof cAlpha === "number" && cAlpha <= 0.01) return false;
     const isWin = isKindOf(parentView, "UIWindow");
     const win = isWin ? parentView : safeCall(parentView, "window");
     if (!win) return false;
@@ -1412,19 +1419,14 @@ function applyMediaInfo(info, apiName, mcHint) {
       }
     }
 
-    log("[UI] Updating media UI & equalizer (hasTrack=" + hasTrack + ", isPlaying=" + mediaState.isPlaying + ")");
     renderMediaState(artBytes > 0 ? artData : null);
     const nextTrackKey = hasTrack ? (title + "|" + artist) : "";
     if (nextTrackKey && nextTrackKey !== eqAppliedTrackKey) {
       eqAppliedTrackKey = nextTrackKey;
       eqTrackSeed = hashString(nextTrackKey);
-      if (eqAnimating) {
-        // Re-apply track-seeded phase offsets smoothly on song change
-        eqAnimating = false;
-      }
     }
+    // Only updates auto-hide (isIdleHidden) and playback timers; NEVER touches page visibility!
     updateAutoHideState("media-update", true);
-    log("[UI] Media UI & equalizer update complete");
   });
 }
 
@@ -2610,13 +2612,71 @@ function applyMicroTextShadow(view, enabled) {
   });
 }
 
-// Refined 0.5pt Liquid Glass specular rim hosted INSIDE rimOverlayView (child of glassBody).
-// Keeping the rim inside the unified content hierarchy with allowsGroupOpacity=true ensures
-// glass backdrop, rim, shadow, and text fade as ONE atomic group (zero outline flash!).
+// Refined 0.5pt specular rim for fallback materials (MTMaterialView / UIBlurEffect ONLY).
+// When UIGlassEffect is active, NO custom rim/gradient/shadow is created so native iOS 27 glass renders cleanly without double-border flicker!
+function clearCustomCardShadow() {
+  if (!cardView) return;
+  safe("clearCardShadow", () => {
+    const layer = safeCall(cardView, "layer");
+    if (!layer) return;
+    safeCall(layer, "setShadowOpacity:", 0.0);
+    if (canCall(layer, "setShadowPath:")) safeCall(layer, "setShadowPath:", null);
+  });
+}
+
+function removeCustomRimLayers() {
+  if (rimGradientLayer) {
+    safe("removeRimGrad", () => safeCall(rimGradientLayer, "removeFromSuperlayer"));
+    rimGradientLayer = null;
+    rimMaskLayer = null;
+  }
+  if (topHighlightView) {
+    safe("removeTopHighlight", () => safeCall(topHighlightView, "removeFromSuperview"));
+    topHighlightView = null;
+  }
+  if (rimOverlayView) {
+    safe("removeRimOverlay", () => safeCall(rimOverlayView, "removeFromSuperview"));
+    rimOverlayView = null;
+  }
+}
+
 function updateSpecularRim(w, h, cornerRadius, choice) {
   if (!glassBody) return;
   const glassLayer = safeCall(glassBody, "layer");
   if (glassLayer) safeCall(glassLayer, "setBorderWidth:", 0);
+
+  // Pure native UIGlassEffect: never draw a second custom border or gradient rim on top!
+  if (activeMaterialKind === "UIGlassEffect") {
+    removeCustomRimLayers();
+    clearCustomCardShadow();
+    return;
+  }
+
+  if (!rimOverlayView) {
+    safe("createRimOverlay", () => {
+      const UIColor = safeClass("UIColor");
+      const clearColor = UIColor ? safeCall(UIColor, "clearColor") : null;
+      const overlay = safeAllocInit("UIView", "initWithFrame:", [0, 0, w, h]);
+      if (!overlay) return;
+      safeCall(overlay, "setClipsToBounds:", true);
+      safeCall(overlay, "setUserInteractionEnabled:", false);
+      safeCall(overlay, "setAutoresizingMask:", 2 | 16);
+      if (clearColor) safeCall(overlay, "setBackgroundColor:", clearColor);
+      const rl = safeCall(overlay, "layer");
+      if (rl) {
+        safeCall(rl, "setMasksToBounds:", true);
+        safeCall(rl, "setCornerRadius:", cornerRadius);
+        safeCall(rl, "setCornerCurve:", "continuous");
+        safeCall(rl, "setAllowsGroupOpacity:", true);
+      }
+      if (scrimView && canCall(glassBody, "insertSubview:aboveSubview:")) {
+        safeCall(glassBody, "insertSubview:aboveSubview:", overlay, scrimView);
+      } else {
+        safeCall(glassBody, "addSubview:", overlay);
+      }
+      rimOverlayView = overlay;
+    });
+  }
 
   const rimHost = rimOverlayView || glassBody;
   const rimHostLayer = safeCall(rimHost, "layer");
@@ -2644,7 +2704,6 @@ function updateSpecularRim(w, h, cornerRadius, choice) {
     const cg3 = c3 ? safeCall(c3, "CGColor") : null;
     const cg4 = c4 ? safeCall(c4, "CGColor") : null;
 
-    // Ensure CGColor handles are real object/pointer values before packing into NSArray
     if (!cg1 || !cg2 || !cg3 || !cg4 ||
         typeof cg1 === "number" || typeof cg2 === "number" ||
         typeof cg3 === "number" || typeof cg4 === "number") {
@@ -2684,7 +2743,6 @@ function updateSpecularRim(w, h, cornerRadius, choice) {
   }, false);
 
   if (!builtGradient) {
-    // Top-edge-only 0.5pt highlight fallback hosted inside rimHost (never a 4-sided box)
     safe("rimTopFallback", () => {
       const UIColor = safeClass("UIColor");
       if (!UIColor) return;
@@ -2707,12 +2765,12 @@ function updateSpecularRim(w, h, cornerRadius, choice) {
   }
 }
 
-// ---------------- Dynamic 120Hz GPU 6-bar Equalizer (CAKeyframeAnimation + CABasicAnimation fallback) ----------------
+// ---------------- Calm 120Hz GPU 6-bar Equalizer (strict isWaveformAnimating no-reset guard) ----------------
 function equalizerWidth() {
   return Math.ceil(UI.eqBarCount * UI.eqBarWidth + (UI.eqBarCount - 1) * UI.eqBarGap);
 }
 
-// Build a genuine native ObjC NSMutableArray<NSNumber *> so CAKeyframeAnimation always receives valid NSArray values
+// Build a genuine native ObjC NSMutableArray<NSNumber *> so CAKeyframeAnimation receives native NSArray values
 function makeNSNumberArray(nums) {
   const NSMutArr = safeClass("NSMutableArray");
   if (NSMutArr && canCall(NSMutArr, "arrayWithCapacity:")) {
@@ -2760,15 +2818,13 @@ function setEqBarsScale(scaleY, targetAlpha, animate) {
 
 function applyBarGPUAnimation(bar, spec, barIndex) {
   const layer = safeCall(bar, "layer");
-  if (!layer || !canCall(layer, "addAnimation:forKey:")) return "";
+  if (!layer || !canCall(layer, "addAnimation:forKey:")) return { mode: "", duration: 0 };
 
-  const seed = (eqTrackSeed || 1337) + barIndex * 197;
-  // Subtle per-song tempo/phase variance while keeping the 6 coprime periods distinct
-  const tempoScale = 0.92 + ((seed % 17) / 100);
-  const duration = Number((spec.duration * tempoScale).toFixed(2));
-  const phase = Number((((spec.phase + ((seed >>> 3) % 100) / 100) % 1.0) * duration).toFixed(2));
+  const seedJitter = (((eqTrackSeed || 0) >>> (barIndex * 3)) % 25) / 100; // subtle 0..0.24s offset variation
+  const kfDuration = spec.duration;
+  const kfOffset = Number(((spec.timeOffset + seedJitter) % kfDuration).toFixed(2));
 
-  // Primary: Native 120Hz GPU CAKeyframeAnimation on transform.scale.y (0.18..1.00 -> ~4pt..24pt)
+  // Primary: Calm 4-5 keyframe CAKeyframeAnimation on transform.scale.y (2.0..2.9s smooth wave)
   const keyframeOk = safe("eqKeyframe", () => {
     const CAKeyframe = safeClass("CAKeyframeAnimation");
     if (!CAKeyframe || !canCall(CAKeyframe, "animationWithKeyPath:")) return false;
@@ -2781,11 +2837,11 @@ function applyBarGPUAnimation(bar, spec, barIndex) {
 
     safeCall(anim, "setValues:", nsVals);
     safeCall(anim, "setKeyTimes:", nsTimes);
-    safeCall(anim, "setDuration:", duration);
+    safeCall(anim, "setDuration:", kfDuration);
     safeCall(anim, "setRepeatCount:", 1e20);
     safeCall(anim, "setRemovedOnCompletion:", false);
-    safeCall(anim, "setTimeOffset:", phase);
-    safeCall(anim, "setCalculationMode:", "linear"); // crisp peaks with zero negative-scale overshoot
+    safeCall(anim, "setTimeOffset:", kfOffset);
+    safeCall(anim, "setCalculationMode:", "linear");
 
     const CAMTF = safeClass("CAMediaTimingFunction");
     if (CAMTF) {
@@ -2796,29 +2852,30 @@ function applyBarGPUAnimation(bar, spec, barIndex) {
     safeCall(layer, "removeAnimationForKey:", EQ_ANIM_KEY);
     safeCall(layer, "addAnimation:forKey:", anim, EQ_ANIM_KEY);
 
-    // Runtime verification: confirm CoreAnimation accepted & attached the keyframe animation
     if (canCall(layer, "animationForKey:")) {
       return !!safeCall(layer, "animationForKey:", EQ_ANIM_KEY);
     }
     return true;
   }, false);
 
-  if (keyframeOk) return "keyframe";
+  if (keyframeOk) return { mode: "keyframe", duration: kfDuration };
 
-  // Fallback: High-contrast CABasicAnimation on transform.scale.y (0.18 -> 1.00) with distinct coprime periods
+  // Fallback: Calm CABasicAnimation on transform.scale.y (1.15..1.70s half-cycle, autoreverses, restrained band range)
+  const basicDur = spec.basicDuration;
+  const basicOffset = Number(((spec.timeOffset + seedJitter) % (basicDur * 2)).toFixed(2));
   const basicOk = safe("eqBasicFallback", () => {
     const CABasic = safeClass("CABasicAnimation");
     if (!CABasic || !canCall(CABasic, "animationWithKeyPath:")) return false;
     const anim = safeCall(CABasic, "animationWithKeyPath:", "transform.scale.y");
     if (!anim) return false;
 
-    safeCall(anim, "setFromValue:", makeNSNumber(0.18));
-    safeCall(anim, "setToValue:", makeNSNumber(1.00));
-    safeCall(anim, "setDuration:", Number((duration * 0.52).toFixed(2)));
+    safeCall(anim, "setFromValue:", makeNSNumber(spec.minScale));
+    safeCall(anim, "setToValue:", makeNSNumber(spec.maxScale));
+    safeCall(anim, "setDuration:", basicDur);
     safeCall(anim, "setAutoreverses:", true);
     safeCall(anim, "setRepeatCount:", 1e20);
     safeCall(anim, "setRemovedOnCompletion:", false);
-    safeCall(anim, "setTimeOffset:", phase);
+    safeCall(anim, "setTimeOffset:", basicOffset);
 
     const CAMTF = safeClass("CAMediaTimingFunction");
     if (CAMTF) {
@@ -2831,46 +2888,49 @@ function applyBarGPUAnimation(bar, spec, barIndex) {
     return true;
   }, false);
 
-  return basicOk ? "basic" : "";
+  return basicOk ? { mode: "basic", duration: basicDur } : { mode: "", duration: 0 };
 }
 
 function syncEqualizerState(shouldAnimate) {
   if (!eqContainer || !eqBars.length) return;
   const want = !!shouldAnimate;
-  if (want === eqAnimating) return;
+
+  // Strict no-reset guard: if already animating while playing & visible, NEVER touch waveform views or animations!
+  if (want === isWaveformAnimating) return;
 
   if (want) {
     let keyframeCount = 0;
     let basicCount = 0;
+    const durs = [];
     safe("eqStart", () => {
       setEqBarsScale(UI.eqPlayingRestScaleY, UI.eqAlphaPlaying, false);
       for (let i = 0; i < eqBars.length; i++) {
         const bar = eqBars[i];
         const spec = UI.eqBarsSpec[i] || UI.eqBarsSpec[0];
-        const mode = bar ? applyBarGPUAnimation(bar, spec, i) : "";
-        if (mode === "keyframe") keyframeCount++;
-        else if (mode === "basic") basicCount++;
+        const res = bar ? applyBarGPUAnimation(bar, spec, i) : { mode: "", duration: 0 };
+        if (res.mode === "keyframe") { keyframeCount++; durs.push(res.duration.toFixed(2) + "s"); }
+        else if (res.mode === "basic") { basicCount++; durs.push(res.duration.toFixed(2) + "s"); }
       }
       if (eqContainer) safeCall(eqContainer, "setAlpha:", UI.eqAlphaPlaying);
     });
-    eqAnimating = true;
+    isWaveformAnimating = true;
     const total = keyframeCount + basicCount;
     if (total > 0) {
       const label = keyframeCount === total ? "CAKeyframeAnimation"
         : (basicCount === total ? "CABasicAnimation" : ("mixed(" + keyframeCount + "kf/" + basicCount + "basic)"));
-      log("Equalizer active: " + label + " (" + total + "/" + eqBars.length + " bars, 120Hz GPU)");
+      log("Equalizer active: " + label + " (" + total + "/" + eqBars.length + " bars, durations=[" + durs.join(",") + "])");
     } else {
       log("WARN: CoreAnimation equalizer unavailable; using static 6-bar fallback");
     }
   } else {
-    eqAnimating = false;
+    isWaveformAnimating = false;
     safe("eqStop", () => {
       for (const bar of eqBars) {
         if (!bar) continue;
         const layer = safeCall(bar, "layer");
         if (layer) safeCall(layer, "removeAnimationForKey:", EQ_ANIM_KEY);
       }
-      // Smoothly collapse to ~3pt resting dots when paused/hidden
+      // Smoothly collapse to ~3pt resting dots (scale.y = 0.18) when paused/hidden
       setEqBarsScale(UI.eqPausedScaleY, UI.eqAlphaPaused, true);
     });
   }
@@ -3113,6 +3173,13 @@ function wireScrubGestures(hitView) {
   });
 }
 
+// Transform-safe geometry helper: uses bounds + center instead of setFrame: so non-identity transforms never corrupt layout
+function setViewGeometrySafe(view, rect) {
+  if (!view || !isValidRect(rect)) return;
+  safeCall(view, "setBounds:", [0, 0, rect[2], rect[3]]);
+  safeCall(view, "setCenter:", [rect[0] + rect[2] / 2, rect[1] + rect[3] / 2]);
+}
+
 function layoutCardSubviews(w, h) {
   const padX = UI.padX;
   const delta = h - UI.defaultHeight;
@@ -3120,8 +3187,12 @@ function layoutCardSubviews(w, h) {
   const artSize = UI.artworkSize;
   const cornerRadius = prefCornerRadius(h);
 
-  // Outer shadow + inner clipped glass body
-  applySoftShadow(cardView, w, h, cornerRadius, UI.cardShadowOpacity, UI.cardShadowRadius, UI.cardShadowOffsetY);
+  // Outer shadow ONLY on fallback materials (UIGlassEffect renders its own native glass shadow & optical rim!)
+  if (activeMaterialKind === "UIGlassEffect") {
+    clearCustomCardShadow();
+  } else {
+    applySoftShadow(cardView, w, h, cornerRadius, UI.cardShadowOpacity, UI.cardShadowRadius, UI.cardShadowOffsetY);
+  }
   if (glassBody) {
     safeCall(glassBody, "setFrame:", [0, 0, w, h]);
     const gl = safeCall(glassBody, "layer");
@@ -3352,21 +3423,24 @@ function buildCard(frame) {
     safeCall(body, "addSubview:", scrim);
   }
 
-  // 1d. Unified rim overlay view inside glassBody (fades atomically with glass & content)
-  const rimOverlay = safeAllocInit("UIView", "initWithFrame:", [0, 0, w, h]);
-  if (rimOverlay) {
-    safeCall(rimOverlay, "setClipsToBounds:", true);
-    safeCall(rimOverlay, "setUserInteractionEnabled:", false);
-    safeCall(rimOverlay, "setAutoresizingMask:", 2 | 16);
-    if (clearColor) safeCall(rimOverlay, "setBackgroundColor:", clearColor);
-    const rl = safeCall(rimOverlay, "layer");
-    if (rl) {
-      safeCall(rl, "setMasksToBounds:", true);
-      safeCall(rl, "setCornerRadius:", cornerRadius);
-      safeCall(rl, "setCornerCurve:", "continuous");
-      safeCall(rl, "setAllowsGroupOpacity:", true);
+  // 1d. Unified rim overlay view ONLY when NOT using native UIGlassEffect (prevents double-border flicker)
+  let rimOverlay = null;
+  if (activeMaterialKind !== "UIGlassEffect") {
+    rimOverlay = safeAllocInit("UIView", "initWithFrame:", [0, 0, w, h]);
+    if (rimOverlay) {
+      safeCall(rimOverlay, "setClipsToBounds:", true);
+      safeCall(rimOverlay, "setUserInteractionEnabled:", false);
+      safeCall(rimOverlay, "setAutoresizingMask:", 2 | 16);
+      if (clearColor) safeCall(rimOverlay, "setBackgroundColor:", clearColor);
+      const rl = safeCall(rimOverlay, "layer");
+      if (rl) {
+        safeCall(rl, "setMasksToBounds:", true);
+        safeCall(rl, "setCornerRadius:", cornerRadius);
+        safeCall(rl, "setCornerCurve:", "continuous");
+        safeCall(rl, "setAllowsGroupOpacity:", true);
+      }
+      safeCall(body, "addSubview:", rimOverlay);
     }
-    safeCall(body, "addSubview:", rimOverlay);
   }
 
   const UIFont = safeClass("UIFont");
@@ -3537,7 +3611,7 @@ function buildCard(frame) {
   artistLabel = aLbl;
   eqContainer = eqHost;
   eqBars = builtBars;
-  eqAnimating = false;
+  isWaveformAnimating = false;
   elapsedLabel = eLbl;
   remainingLabel = rLbl;
   progressHitView = hitView;
@@ -3550,6 +3624,8 @@ function buildCard(frame) {
   toggleButton = makeBtn("toggle", BTN_TOGGLE_TAG);
   nextButton = makeBtn("next", BTN_NEXT_TAG);
 
+  lastRenderedTitle = null;
+  lastRenderedArtist = null;
   lastRenderedArtworkKey = "";
   lastRenderedPlaying = null;
   lastRenderedElapsedText = "";
@@ -3563,7 +3639,7 @@ function buildCard(frame) {
 
 // ---------------- UI Rendering ----------------
 function renderProgressOnly() {
-  // Never overwrite user's live scrub preview while dragging
+  // Never overwrite user's live scrub preview while dragging; ONLY updates time labels & progress bar width
   if (!cardView || isScrubbing) return;
   safe("renderProgress", () => {
     const hasDur = mediaState.hasTrack && mediaState.duration > 0;
@@ -3597,8 +3673,14 @@ function renderMediaState(artData) {
     const titleText = mediaState.hasTrack ? (mediaState.title || "Unknown Title") : "Not Playing";
     const artistText = mediaState.hasTrack ? (mediaState.artist || "") : "";
 
-    if (titleLabel) safeCall(titleLabel, "setText:", titleText);
-    if (artistLabel) safeCall(artistLabel, "setText:", artistText);
+    if (titleLabel && titleText !== lastRenderedTitle) {
+      safeCall(titleLabel, "setText:", titleText);
+      lastRenderedTitle = titleText;
+    }
+    if (artistLabel && artistText !== lastRenderedArtist) {
+      safeCall(artistLabel, "setText:", artistText);
+      lastRenderedArtist = artistText;
+    }
 
     if (lastRenderedPlaying !== mediaState.isPlaying) {
       lastRenderedPlaying = mediaState.isPlaying;
@@ -3675,7 +3757,7 @@ function detach(reason) {
     artistLabel = null;
     eqContainer = null;
     eqBars = [];
-    eqAnimating = false;
+    isWaveformAnimating = false;
     eqAppliedTrackKey = "";
     elapsedLabel = null;
     remainingLabel = null;
@@ -3691,10 +3773,15 @@ function detach(reason) {
     toggleButton = null;
     nextButton = null;
     lastParentBounds = null;
+    lastRenderedTitle = null;
+    lastRenderedArtist = null;
     lastRenderedArtworkKey = "";
     lastRenderedPlaying = null;
-    lastVisibilityLogKey = "";
     isCardVisible = true;
+    isPageHidden = false;
+    isIdleHidden = false;
+    lastPageHiddenReason = "home-page1";
+    lastPageHookMs = 0;
     isHomeDragging = false;
     homeDragToken++;
     predictiveShowUntilMs = 0;
@@ -3703,7 +3790,6 @@ function detach(reason) {
     dismissingOverlayUntilMs.spotlight = 0;
     dismissingOverlayUntilMs.folder = 0;
     pausedSinceMs = 0;
-    autoHidden = false;
     autoHideTimerToken++;
     overlayFlags.today = false;
     overlayFlags.library = false;
@@ -3795,35 +3881,27 @@ function updateLayoutAndStyle(force) {
     const boundsChanged = isValidRect(b) && !sameRect(b, lastParentBounds);
     const choice = prefBlurChoice();
     const styleChanged = choice !== currentBlurChoice;
+
+    // Steady-state periodic guard: NEVER touch cardView frame/bounds/alpha/hidden/effect/rim/z-order unless actually changed!
+    if (!force && !boundsChanged && !styleChanged) {
+      return;
+    }
+
     if (styleChanged) currentBlurChoice = choice;
 
-    let frame = null;
-    if (force || boundsChanged || styleChanged) {
-      frame = computeCurrentCardFrame();
-      if (frame) {
-        if (styleChanged) {
-          swapBackdropView(choice, frame[2], frame[3], prefCornerRadius(frame[3]));
-        }
-        safeCall(cardView, "setFrame:", frame);
-        layoutCardSubviews(frame[2], frame[3]);
-        lastParentBounds = b;
+    const frame = computeCurrentCardFrame();
+    if (frame) {
+      if (styleChanged) {
+        swapBackdropView(choice, frame[2], frame[3], prefCornerRadius(frame[3]));
       }
+      // Transform-safe geometry update (uses bounds + center instead of setFrame:)
+      setViewGeometrySafe(cardView, frame);
+      layoutCardSubviews(frame[2], frame[3]);
+      lastParentBounds = b;
     }
 
     if (force || styleChanged) {
       applyThemeColors(choice);
-    }
-
-    if (safeCall(cardView, "isHidden")) safeCall(cardView, "setHidden:", false);
-
-    if (isCardVisible) {
-      const subs = safeCall(parentView, "subviews");
-      if (Array.isArray(subs) && subs.length > 0) {
-        const lastSub = subs[subs.length - 1];
-        if (!lastSub || safeCall(lastSub, "tag") !== TAG) {
-          safeCall(parentView, "bringSubviewToFront:", cardView);
-        }
-      }
     }
   });
 }
@@ -3844,7 +3922,7 @@ if (!attach("start")) {
   });
 }
 
-// Low-frequency maintenance heartbeat (6s).
+// Low-frequency maintenance heartbeat (6s fallback only; respects 0.5s page-hook cooldown & never redraws steady-state card).
 every(6, () => {
   if (!active) return;
   heartbeatCounter++;
@@ -3855,16 +3933,21 @@ every(6, () => {
     return;
   }
 
-  reconcileStaleOverlayFlags();
-  // Catch auto-hide elapsed while device slept or screen was off
-  if (!mediaState.isPlaying && !autoHidden && pausedSinceMs > 0) {
+  // Respect 0.5s cooldown after any recent page/overlay hook before running fallback reconciliation
+  if ((Date.now() - lastPageHookMs) >= 500) {
+    reconcileStaleOverlayFlags();
+    applyCardPageVisibility("heartbeat", true);
+  }
+
+  // Catch auto-hide elapsed while device slept or screen was off (decoupled from page visibility)
+  if (!mediaState.isPlaying && !isIdleHidden && pausedSinceMs > 0) {
     const mins = prefNumber("autoHideMinutes", 0, 30, UI.defaultAutoHideMinutes);
     if (mins > 0 && (Date.now() - pausedSinceMs) >= mins * 60000) {
-      autoHidden = true;
+      isIdleHidden = true;
       log("Auto-hide triggered (heartbeat) after " + mins + " min paused/idle");
+      applyCardVisibility("heartbeat", "autoHide:paused", true);
     }
   }
-  applyCardPageVisibility("heartbeat", true);
 
   const visible = isHomeScreenVisible();
   if (!visible) {
@@ -3894,7 +3977,7 @@ onSwitch(on => {
     log("Switched ON");
     lastLoggedSignature = "";
     pausedSinceMs = 0;
-    autoHidden = false;
+    isIdleHidden = false;
     autoHideTimerToken++;
     if (!cardView) attach("switch-on");
     else {

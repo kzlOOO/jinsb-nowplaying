@@ -5,12 +5,12 @@
     {
       "id": "com.kzlooo.homenowplaying",
       "name": "HomeNowPlaying",
-      "version": "0.4.7",
+      "version": "0.4.8",
       "author": "kzlOOO",
-      "description": "Ultra-clear iOS 27 Liquid Glass Now Playing card with flicker-free group-opacity fades, dynamic 120Hz GPU CAKeyframeAnimation 6-bar equalizer, interactive seek bar, and multi-API track skip.",
+      "description": "Ultra-clear iOS 27 Liquid Glass Now Playing card with decoupled visibility (zero flicker), calm never-resetting GPU 6-bar equalizer, interactive seek bar, and multi-API track skip.",
       "section": "Home Screen",
-      "file": "packages/com.kzlooo.homenowplaying-0.4.7.json",
-      "sha256": "dc1c9cd4735f7434aa190c6b41e2eb686a71b28c08f86c4cf10aec441e0ef0cc"
+      "file": "packages/com.kzlooo.homenowplaying-0.4.8.json",
+      "sha256": "c05e073a9fd914acbd9b36b311b5cf063dfef4891d94315e78d26fc06d5626f6"
     }
   ]
 }
