@@ -5,12 +5,12 @@
     {
       "id": "com.kzlooo.homenowplaying",
       "name": "HomeNowPlaying",
-      "version": "0.3.1",
+      "version": "0.4.0",
       "author": "kzlOOO",
-      "description": "Displays a Now Playing card with artwork, track info, elapsed/remaining progress bar, animated 6-bar equalizer, and playback controls in the Home Screen dock area.",
+      "description": "Liquid Glass Now Playing card pinned to Home Screen Page 1 only (hides on Today View, Page 2+, App Library, and Spotlight).",
       "section": "Home Screen",
-      "file": "packages/com.kzlooo.homenowplaying-0.3.1.json",
-      "sha256": "49753be4655f4658db921b7ce1f717a7a67ea0e4eb90de841aac1fd4db3b25ca"
+      "file": "packages/com.kzlooo.homenowplaying-0.4.0.json",
+      "sha256": "d8f265a35d7e0ab78be36c7fff84cb1efad126d70f2e77ffea1b4d3fde6d1ac9"
     }
   ]
 }

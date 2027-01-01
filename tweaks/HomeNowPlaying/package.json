@@ -1,10 +1,10 @@
 {
   "id": "com.kzlooo.homenowplaying",
   "name": "HomeNowPlaying",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "author": "kzlOOO",
   "section": "Home Screen",
-  "description": "Displays a Now Playing card with artwork, track info, elapsed/remaining progress bar, animated 6-bar equalizer, and playback controls in the Home Screen dock area.",
+  "description": "Liquid Glass Now Playing card pinned to Home Screen Page 1 only (hides on Today View, Page 2+, App Library, and Spotlight).",
   "prefs": [
     {
       "key": "cardHeight",
@@ -37,26 +37,26 @@
       "key": "cornerRadius",
       "title": "Corner radius (pt)",
       "kind": "slider",
-      "default": 28,
-      "min": 16,
-      "max": 38,
+      "default": 32,
+      "min": 18,
+      "max": 40,
       "step": 1
     },
     {
       "key": "blurStyle",
       "title": "Blur style",
       "kind": "choice",
-      "default": "Dark Thin",
+      "default": "Dark Ultra Thin",
       "options": [
-        "Dark Thin",
         "Dark Ultra Thin",
+        "Dark Thin",
         "System Material",
         "Light Thin"
       ]
     },
     {
       "key": "note1",
-      "title": "v0.3.1: Native-proportioned 180pt Now Playing card with GPU-driven 6-bar equalizer animation.",
+      "title": "v0.4.0: Shows only on Home Screen Page 1 (follows scroll & hides on Today View, Page 2+, App Library, and Spotlight).",
       "kind": "note"
     }
   ]
