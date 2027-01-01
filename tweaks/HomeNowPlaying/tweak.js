@@ -1,15 +1,15 @@
-// HomeNowPlaying (v0.4.5) for jinsb
+// HomeNowPlaying (v0.4.6) for jinsb
 // Target: iPhone 17 Pro / iOS 27.2.1 (SpringBoard Home Screen Page 1 dock area)
 // Native iOS 27 Liquid Glass Now Playing card:
 //   - Attached directly to SBRootFolderView for guaranteed button & scrub bar hit-testing
-//   - Native UIGlassEffect -> MTMaterialView -> UIBlurEffect backdrop with subtle top-only specular highlight
+//   - Ultra-clear UIGlassEffect -> MTMaterialView -> UIBlurEffect backdrop with 0.5pt glass rim & micro text shadows
 //   - Multi-tier track skip (SBMediaController internal cmd -> MediaRemote -> MPMusicPlayerController) + idle guard
 //   - Interactive tap & drag scrubbable progress bar with live expansion animation & safe seek
-//   - Safe GPU CABasicAnimation 6-bar equalizer with organic phrase variation
-//   - Instant low-frequency scroll/page/folder/overlay hooks (zero per-frame hooks) + snappy current-state fades
+//   - Musical envelope 6-bar equalizer (attack/release phrasing, band profiles, neighbor wave coupling, zero idle CPU)
+//   - Predictive Page 1 return & instant low-frequency hooks (zero per-frame hooks) + snappy current-state fades
 // Compatible with both resident mode (resident.js) and bridge mode (Script.m).
 
-const VERSION = "0.4.5";
+const VERSION = "0.4.6";
 const TAG = 0x484E50;          // "HNP" (4738640)
 const BTN_PREV_TAG = 0x484E51;
 const BTN_TOGGLE_TAG = 0x484E52;
@@ -33,18 +33,21 @@ const UI = {
   minCornerRadius: 18,
   maxCornerRadius: 40,
 
-  // Glass depth, ambient artwork bleed, top-edge-only specular highlight & soft card shadow
-  darkScrimAlpha: 0.03,        // ultra-light scrim on UIBlurEffect fallback only (0.0 on UIGlassEffect/MTMaterialView)
-  ambientArtworkAlpha: 0.11,   // delicate diffused artwork glow behind glass without muddying wallpaper
+  // Ultra-clear Liquid Glass depth, subtle ambient glow, 0.5pt glass rim & soft card shadow
+  darkScrimAlpha: 0.0,         // zero muddy dark overlay on clear glass & ultra-thin blur
+  darkThinScrimAlpha: 0.04,    // barely perceptible tint only when user explicitly selects "Dark Thin"
+  ambientArtworkAlpha: 0.09,   // delicate 8..12% album color harmony without darkening wallpaper
   ambientThumbPx: 24,          // tiny blurred-on-upscale thumbnail (zero CPU filter cost)
-  rimWidth: 0.5,               // pt (delicate 0.5pt top-edge glass sheen)
-  rimTopAlphaDark: 0.36,
-  rimTopAlphaGlass: 0.18,      // subtler when UIGlassEffect already draws native refraction
-  rimUpperMidAlphaDark: 0.09,
-  rimLowerMidAlphaDark: 0.0,   // zero border on sides/bottom (eliminates uniform box outline)
-  rimBottomAlphaDark: 0.0,
+  rimWidth: 0.5,               // pt (0.5pt refined glass specular rim)
+  rimTopAlpha: 0.26,           // 0.22..0.28 luminous top-edge highlight
+  rimCornerAlpha: 0.14,        // gentle corner catch-light
+  rimMidAlpha: 0.07,
+  rimBottomAlpha: 0.04,        // fades softly to 0.04 at bottom so glass contour stays crisp
   topHighlightFallbackAlpha: 0.24,
-  cardShadowOpacity: 0.22,
+  textShadowOpacity: 0.20,     // micro text/button legibility shadow over bright wallpapers
+  textShadowRadius: 2.0,
+  textShadowOffsetY: 0.5,
+  cardShadowOpacity: 0.20,
   cardShadowRadius: 20,
   cardShadowOffsetY: 8,
 
@@ -75,30 +78,33 @@ const UI = {
   artistHeight: 19,
   titleArtistGap: 2.5,         // tight Apple typography spacing (2..3pt)
 
-  // Delicate 6-bar equalizer (top-right, total width ~24pt)
-  // Uses proven-safe CABasicAnimation("bounds.size.height") with distinct coprime periods,
-  // per-band amplitude envelopes, and gentle low-frequency phrase variation while playing.
+  // Organic Musical-Envelope 6-bar Equalizer (top-right, total width ~24pt)
+  // Lightweight 0.16s timer ONLY while playing + visible + not scrubbing (0% idle CPU).
+  // Models phrase accents, brief rests, per-band profiles, and neighbor wave coupling.
   eqBarCount: 6,
   eqBarWidth: 2.3,
   eqBarGap: 2.0,
   eqHeight: 18,
-  eqDotHeight: 2.6,            // subtle dot height when paused
-  eqAlphaPlaying: 0.72,        // refined translucent vibrancy presence
-  eqAlphaPaused: 0.22,
+  eqDotHeight: 3.0,            // native Apple 3pt resting dots when paused
+  eqAlphaPlaying: 0.74,        // refined translucent vibrancy presence
+  eqAlphaPaused: 0.24,
+  eqTickInterval: 0.16,        // 0.14..0.18s musical envelope step
+  eqAttackDuration: 0.13,      // snappy attack on strong beats
+  eqReleaseDuration: 0.18,     // smooth musical decay on release
   eqPauseAnimDuration: 0.22,
   eqBarsSpec: [
-    // Band 0 (sub-bass, left outer): warm low pulses
-    { minH: 2.8, maxH: 10.5, restH: 5.5,  baseDuration: 0.53, phase: 0.07 },
-    // Band 1 (low-mid): syncopated medium bounce
-    { minH: 3.2, maxH: 15.0, restH: 10.0, baseDuration: 0.43, phase: 0.29 },
-    // Band 2 (mid / vocal, center-left): tallest dynamic range
-    { minH: 3.6, maxH: 18.0, restH: 14.5, baseDuration: 0.37, phase: 0.13 },
-    // Band 3 (upper-mid / snare, center-right): crisp asymmetric motion
-    { minH: 3.4, maxH: 17.0, restH: 11.5, baseDuration: 0.59, phase: 0.41 },
-    // Band 4 (presence): melodic flutter
-    { minH: 3.2, maxH: 14.5, restH: 12.0, baseDuration: 0.47, phase: 0.19 },
-    // Band 5 (treble / hi-hat, right outer): fast delicate ticks
-    { minH: 2.6, maxH: 10.0, restH: 6.0,  baseDuration: 0.31, phase: 0.23 }
+    // Band 0 (sub-bass, left outer): delicate warm follow
+    { minH: 3.0, maxH: 10.5, gain: 0.70, phase: 0.10 },
+    // Band 1 (low-mid): expressive body bounce
+    { minH: 3.2, maxH: 15.0, gain: 0.90, phase: 0.85 },
+    // Band 2 (mid / vocal, center-left): tallest dynamic peak
+    { minH: 3.6, maxH: 18.0, gain: 1.00, phase: 1.65 },
+    // Band 3 (upper-mid / snare, center-right): crisp tall peaks
+    { minH: 3.6, maxH: 17.5, gain: 0.98, phase: 2.40 },
+    // Band 4 (presence): lively melodic shimmer
+    { minH: 3.2, maxH: 14.5, gain: 0.88, phase: 3.20 },
+    // Band 5 (treble / hi-hat, right outer): delicate high accents
+    { minH: 3.0, maxH: 10.0, gain: 0.68, phase: 4.00 }
   ],
 
   // Middle row: interactive vibrancy capsule progress bar + restrained monospaced time labels
@@ -134,17 +140,18 @@ const UI = {
 
   // Snappy visibility fade durations & Auto-Hide defaults
   fadeOutDuration: 0.11,       // crisp 110ms fade-out on drag start / folder open / overlay
-  fadeInDuration: 0.15,        // snappy 150ms fade-in on landing back on Page 1
+  fadeInDuration: 0.13,        // snappy 130ms predictive fade-in on return to Page 1
   defaultAutoHideMinutes: 3    // 0 = disabled
 };
 
 const BLUR_STYLES = {
-  "Liquid Glass": 16,       // UIGlassEffect(Regular) -> MTMaterialView -> Dark Ultra Thin
-  "Liquid Glass Clear": 16, // UIGlassEffect(Clear) -> MTMaterialView -> Dark Ultra Thin
-  "Dark Ultra Thin": 16,    // Legacy default -> UIGlassEffect(Regular) -> MTMaterialView -> Dark Ultra Thin
-  "Dark Thin": 17,          // UIBlurEffectStyleSystemThinMaterialDark
-  "System Material": 8,     // UIBlurEffectStyleSystemMaterial
-  "Light Thin": 12          // UIBlurEffectStyleSystemThinMaterialLight
+  "Liquid Glass": 16,         // Ultra-clear UIGlassEffect(Clear->Regular) -> MTMaterialView -> Dark Ultra Thin
+  "Liquid Glass Regular": 16, // Frosted UIGlassEffect(Regular) -> MTMaterialView -> Dark Ultra Thin
+  "Liquid Glass Clear": 16,   // Alias for Clear UIGlassEffect
+  "Dark Ultra Thin": 16,      // Legacy default -> UIGlassEffect -> MTMaterialView -> UIBlurEffect(16)
+  "Dark Thin": 17,            // UIBlurEffectStyleSystemThinMaterialDark
+  "System Material": 8,       // UIBlurEffectStyleSystemMaterial
+  "Light Thin": 12            // UIBlurEffectStyleSystemThinMaterialLight
 };
 
 // MediaRemote info dictionary keys & command constants
@@ -184,9 +191,12 @@ let artistLabel = null;
 let eqContainer = null;
 let eqBars = [];
 let eqAnimating = false;
+let eqTimerStop = null;
+let eqStep = 0;
+let eqEnergy = 0.45;
+let eqBarHeights = [3.0, 3.0, 3.0, 3.0, 3.0, 3.0];
 let eqTrackSeed = 0;
 let eqAppliedTrackKey = "";
-let eqPhraseTick = 0;
 let mcControlsProbed = false;
 let elapsedLabel = null;
 let remainingLabel = null;
@@ -212,6 +222,13 @@ let isCardVisible = true;
 let lastVisibilityLogKey = "";
 let isHomeDragging = false;
 let homeDragToken = 0;
+let predictiveShowUntilMs = 0;
+const dismissingOverlayUntilMs = {
+  today: 0,
+  library: 0,
+  spotlight: 0,
+  folder: 0
+};
 let scrollNotifTargetBound = false;
 let scrollDelegateLogged = false;
 const installedHookKeys = new Set();
@@ -647,148 +664,167 @@ function evaluateHomePage1State() {
       return { visible: false, reason: "scroll:dragging" };
     }
 
+    const now = Date.now();
+    const skipToday = now < dismissingOverlayUntilMs.today;
+    const skipLibrary = now < dismissingOverlayUntilMs.library;
+    const skipSpotlight = now < dismissingOverlayUntilMs.spotlight;
+    const skipFolder = now < dismissingOverlayUntilMs.folder;
+    const predictiveReturn = now < predictiveShowUntilMs;
+
     const ic = getIconController();
     const im = getIconManager();
     const rfc = getRootFolderController();
     const rfv = rootFolderView;
 
-    // 1. Today View (Widgets page) checks
-    if (ic) {
-      if (canCall(ic, "isTodayViewOverlayPresented") && safeCall(ic, "isTodayViewOverlayPresented")) {
-        return { visible: false, reason: "today:SBIconController.isTodayViewOverlayPresented" };
-      }
-      if (canCall(ic, "isOverlayTodayViewVisible") && safeCall(ic, "isOverlayTodayViewVisible")) {
-        return { visible: false, reason: "today:SBIconController.isOverlayTodayViewVisible" };
-      }
-      if (canCall(ic, "isTodayViewVisible") && safeCall(ic, "isTodayViewVisible")) {
-        return { visible: false, reason: "today:SBIconController.isTodayViewVisible" };
-      }
-    }
-    if (im) {
-      if (canCall(im, "isOverlayTodayViewVisible") && safeCall(im, "isOverlayTodayViewVisible")) {
-        return { visible: false, reason: "today:SBHIconManager.isOverlayTodayViewVisible" };
-      }
-      if (canCall(im, "isTodayViewVisible") && safeCall(im, "isTodayViewVisible")) {
-        return { visible: false, reason: "today:SBHIconManager.isTodayViewVisible" };
-      }
-    }
-    if (rfc) {
-      if (canCall(rfc, "isOverlayTodayViewVisible") && safeCall(rfc, "isOverlayTodayViewVisible")) {
-        return { visible: false, reason: "today:SBRootFolderController.isOverlayTodayViewVisible" };
-      }
-      if (canCall(rfc, "isTodayViewVisible") && safeCall(rfc, "isTodayViewVisible")) {
-        return { visible: false, reason: "today:SBRootFolderController.isTodayViewVisible" };
-      }
-      for (const progSel of ["todayViewPresentationProgress", "leadingCustomViewVisibilityProgress"]) {
-        if (canCall(rfc, progSel)) {
-          const p = toSafeNumber(safeCall(rfc, progSel), 0);
-          if (p > 0.02) return { visible: false, reason: "today:rfc." + progSel + "=" + p.toFixed(2) };
+    // 1. Today View (Widgets page) checks (skipped briefly while Today View is actively dismissing)
+    if (!skipToday) {
+      if (ic) {
+        if (canCall(ic, "isTodayViewOverlayPresented") && safeCall(ic, "isTodayViewOverlayPresented")) {
+          return { visible: false, reason: "today:SBIconController.isTodayViewOverlayPresented" };
+        }
+        if (canCall(ic, "isOverlayTodayViewVisible") && safeCall(ic, "isOverlayTodayViewVisible")) {
+          return { visible: false, reason: "today:SBIconController.isOverlayTodayViewVisible" };
+        }
+        if (canCall(ic, "isTodayViewVisible") && safeCall(ic, "isTodayViewVisible")) {
+          return { visible: false, reason: "today:SBIconController.isTodayViewVisible" };
         }
       }
-      if (canCall(rfc, "todayViewController")) {
-        const tvc = safeCall(rfc, "todayViewController");
-        const tv = tvc ? safeCall(tvc, "viewIfLoaded") || safeCall(tvc, "view") : null;
-        if (tv && isViewOnScreen(tv)) {
-          return { visible: false, reason: "today:rfc.todayViewController.view" };
+      if (im) {
+        if (canCall(im, "isOverlayTodayViewVisible") && safeCall(im, "isOverlayTodayViewVisible")) {
+          return { visible: false, reason: "today:SBHIconManager.isOverlayTodayViewVisible" };
+        }
+        if (canCall(im, "isTodayViewVisible") && safeCall(im, "isTodayViewVisible")) {
+          return { visible: false, reason: "today:SBHIconManager.isTodayViewVisible" };
         }
       }
-    }
-    if (rfv) {
-      for (const progSel of ["leadingCustomViewVisibilityProgress", "todayViewVisibilityProgress"]) {
-        if (canCall(rfv, progSel)) {
-          const p = toSafeNumber(safeCall(rfv, progSel), 0);
-          if (p > 0.02) return { visible: false, reason: "today:rfv." + progSel + "=" + p.toFixed(2) };
+      if (rfc) {
+        if (canCall(rfc, "isOverlayTodayViewVisible") && safeCall(rfc, "isOverlayTodayViewVisible")) {
+          return { visible: false, reason: "today:SBRootFolderController.isOverlayTodayViewVisible" };
+        }
+        if (canCall(rfc, "isTodayViewVisible") && safeCall(rfc, "isTodayViewVisible")) {
+          return { visible: false, reason: "today:SBRootFolderController.isTodayViewVisible" };
+        }
+        for (const progSel of ["todayViewPresentationProgress", "leadingCustomViewVisibilityProgress"]) {
+          if (canCall(rfc, progSel)) {
+            const p = toSafeNumber(safeCall(rfc, progSel), 0);
+            if (p > 0.02) return { visible: false, reason: "today:rfc." + progSel + "=" + p.toFixed(2) };
+          }
+        }
+        if (canCall(rfc, "todayViewController")) {
+          const tvc = safeCall(rfc, "todayViewController");
+          const tv = tvc ? safeCall(tvc, "viewIfLoaded") || safeCall(tvc, "view") : null;
+          if (tv && isViewOnScreen(tv)) {
+            return { visible: false, reason: "today:rfc.todayViewController.view" };
+          }
         }
       }
-      if (canCall(rfv, "isTodayViewVisible") && safeCall(rfv, "isTodayViewVisible")) {
-        return { visible: false, reason: "today:rfv.isTodayViewVisible" };
+      if (rfv) {
+        for (const progSel of ["leadingCustomViewVisibilityProgress", "todayViewVisibilityProgress"]) {
+          if (canCall(rfv, progSel)) {
+            const p = toSafeNumber(safeCall(rfv, progSel), 0);
+            if (p > 0.02) return { visible: false, reason: "today:rfv." + progSel + "=" + p.toFixed(2) };
+          }
+        }
+        if (canCall(rfv, "isTodayViewVisible") && safeCall(rfv, "isTodayViewVisible")) {
+          return { visible: false, reason: "today:rfv.isTodayViewVisible" };
+        }
       }
-    }
-    if (overlayFlags.today) {
-      return { visible: false, reason: "today:hookFlag" };
+      if (overlayFlags.today) {
+        return { visible: false, reason: "today:hookFlag" };
+      }
     }
 
     // 2. App Library checks
-    if (im && canCall(im, "isMainDisplayLibraryViewVisible") && safeCall(im, "isMainDisplayLibraryViewVisible")) {
-      return { visible: false, reason: "library:SBHIconManager.isMainDisplayLibraryViewVisible" };
-    }
-    if (rfc) {
-      if (canCall(rfc, "isLibraryViewVisible") && safeCall(rfc, "isLibraryViewVisible")) {
-        return { visible: false, reason: "library:rfc.isLibraryViewVisible" };
+    if (!skipLibrary) {
+      if (im && canCall(im, "isMainDisplayLibraryViewVisible") && safeCall(im, "isMainDisplayLibraryViewVisible")) {
+        return { visible: false, reason: "library:SBHIconManager.isMainDisplayLibraryViewVisible" };
       }
-      if (canCall(rfc, "trailingCustomViewVisibilityProgress")) {
-        const p = toSafeNumber(safeCall(rfc, "trailingCustomViewVisibilityProgress"), 0);
-        if (p > 0.02) return { visible: false, reason: "library:rfc.trailingCustomViewVisibilityProgress=" + p.toFixed(2) };
+      if (rfc) {
+        if (canCall(rfc, "isLibraryViewVisible") && safeCall(rfc, "isLibraryViewVisible")) {
+          return { visible: false, reason: "library:rfc.isLibraryViewVisible" };
+        }
+        if (canCall(rfc, "trailingCustomViewVisibilityProgress")) {
+          const p = toSafeNumber(safeCall(rfc, "trailingCustomViewVisibilityProgress"), 0);
+          if (p > 0.02) return { visible: false, reason: "library:rfc.trailingCustomViewVisibilityProgress=" + p.toFixed(2) };
+        }
       }
-    }
-    if (rfv && canCall(rfv, "trailingCustomViewVisibilityProgress")) {
-      const p = toSafeNumber(safeCall(rfv, "trailingCustomViewVisibilityProgress"), 0);
-      if (p > 0.02) return { visible: false, reason: "library:rfv.trailingCustomViewVisibilityProgress=" + p.toFixed(2) };
-    }
-    if (overlayFlags.library) {
-      return { visible: false, reason: "library:hookFlag" };
+      if (rfv && canCall(rfv, "trailingCustomViewVisibilityProgress")) {
+        const p = toSafeNumber(safeCall(rfv, "trailingCustomViewVisibilityProgress"), 0);
+        if (p > 0.02) return { visible: false, reason: "library:rfv.trailingCustomViewVisibilityProgress=" + p.toFixed(2) };
+      }
+      if (overlayFlags.library) {
+        return { visible: false, reason: "library:hookFlag" };
+      }
     }
 
     // 3. Spotlight / Search checks
-    for (const [label, obj] of [["ic", ic], ["im", im], ["rfc", rfc]]) {
-      if (!obj) continue;
-      if (canCall(obj, "isSpotlightVisible") && safeCall(obj, "isSpotlightVisible")) {
-        return { visible: false, reason: "spotlight:" + label + ".isSpotlightVisible" };
+    if (!skipSpotlight) {
+      for (const [label, obj] of [["ic", ic], ["im", im], ["rfc", rfc]]) {
+        if (!obj) continue;
+        if (canCall(obj, "isSpotlightVisible") && safeCall(obj, "isSpotlightVisible")) {
+          return { visible: false, reason: "spotlight:" + label + ".isSpotlightVisible" };
+        }
+        if (canCall(obj, "isSearchVisible") && safeCall(obj, "isSearchVisible")) {
+          return { visible: false, reason: "spotlight:" + label + ".isSearchVisible" };
+        }
       }
-      if (canCall(obj, "isSearchVisible") && safeCall(obj, "isSearchVisible")) {
-        return { visible: false, reason: "spotlight:" + label + ".isSearchVisible" };
+      if (rfv && canCall(rfv, "searchVisibilityProgress")) {
+        const p = toSafeNumber(safeCall(rfv, "searchVisibilityProgress"), 0);
+        if (p > 0.02) return { visible: false, reason: "spotlight:rfv.searchVisibilityProgress=" + p.toFixed(2) };
       }
-    }
-    if (rfv && canCall(rfv, "searchVisibilityProgress")) {
-      const p = toSafeNumber(safeCall(rfv, "searchVisibilityProgress"), 0);
-      if (p > 0.02) return { visible: false, reason: "spotlight:rfv.searchVisibilityProgress=" + p.toFixed(2) };
-    }
-    if (overlayFlags.spotlight) {
-      return { visible: false, reason: "spotlight:hookFlag" };
-    }
-    const winOverlay = checkVisibleOverlayWindows();
-    if (winOverlay) {
-      return { visible: false, reason: winOverlay };
+      if (overlayFlags.spotlight) {
+        return { visible: false, reason: "spotlight:hookFlag" };
+      }
+      const winOverlay = checkVisibleOverlayWindows();
+      if (winOverlay) {
+        if (!(skipToday && /^today:/.test(winOverlay)) && !(skipLibrary && /^library:/.test(winOverlay))) {
+          return { visible: false, reason: winOverlay };
+        }
+      }
     }
 
     // 4. Open folder check (hide while inside a folder opened from Page 1)
-    if (im && ((canCall(im, "hasOpenFolder") && safeCall(im, "hasOpenFolder")) ||
-        (canCall(im, "isFolderOpen") && safeCall(im, "isFolderOpen")))) {
-      return { visible: false, reason: "folder:SBHIconManager" };
-    }
-    if (rfc && canCall(rfc, "hasOpenFolder") && safeCall(rfc, "hasOpenFolder")) {
-      return { visible: false, reason: "folder:SBRootFolderController" };
-    }
-    if (overlayFlags.folder) {
-      return { visible: false, reason: "folder:hookFlag" };
+    if (!skipFolder) {
+      if (im && ((canCall(im, "hasOpenFolder") && safeCall(im, "hasOpenFolder")) ||
+          (canCall(im, "isFolderOpen") && safeCall(im, "isFolderOpen")))) {
+        return { visible: false, reason: "folder:SBHIconManager" };
+      }
+      if (rfc && canCall(rfc, "hasOpenFolder") && safeCall(rfc, "hasOpenFolder")) {
+        return { visible: false, reason: "folder:SBRootFolderController" };
+      }
+      if (overlayFlags.folder) {
+        return { visible: false, reason: "folder:hookFlag" };
+      }
     }
 
-    // 5. Scroll position & page index check (read-only; evaluated at low-frequency events only)
-    if (homeScrollView) {
-      const off = safeCall(homeScrollView, "contentOffset");
-      if (Array.isArray(off) && off.length >= 2 && Number.isFinite(off[0])) {
-        const ox = off[0];
-        if (ox < page1X - 12) {
-          return { visible: false, reason: "today:scrollOffset(ox=" + Math.round(ox) + ",page1X=" + Math.round(page1X) + ")" };
+    // 5. Scroll position & page index check (skipped during brief predictive Page 1 deceleration window)
+    if (!predictiveReturn) {
+      if (homeScrollView) {
+        const off = safeCall(homeScrollView, "contentOffset");
+        if (Array.isArray(off) && off.length >= 2 && Number.isFinite(off[0])) {
+          const ox = off[0];
+          if (ox < page1X - 12) {
+            return { visible: false, reason: "today:scrollOffset(ox=" + Math.round(ox) + ",page1X=" + Math.round(page1X) + ")" };
+          }
+          if (Math.abs(ox - page1X) > 24) {
+            return { visible: false, reason: "page2+:scrollOffset(ox=" + Math.round(ox) + ",page1X=" + Math.round(page1X) + ")" };
+          }
         }
-        if (Math.abs(ox - page1X) > 24) {
-          return { visible: false, reason: "page2+:scrollOffset(ox=" + Math.round(ox) + ",page1X=" + Math.round(page1X) + ")" };
+      }
+
+      if (rfv && canCall(rfv, "currentPageIndex") && canCall(rfv, "firstIconPageIndex")) {
+        const curIdx = toSafeNumber(safeCall(rfv, "currentPageIndex"), NaN);
+        const firstIdx = toSafeNumber(safeCall(rfv, "firstIconPageIndex"), NaN);
+        if (Number.isFinite(curIdx) && Number.isFinite(firstIdx) && curIdx !== firstIdx) {
+          if (curIdx < firstIdx) {
+            return { visible: false, reason: "today:pageIndex(" + curIdx + "<" + firstIdx + ")" };
+          }
+          return { visible: false, reason: "page2+:pageIndex(" + curIdx + "!=" + firstIdx + ")" };
         }
       }
     }
 
-    if (rfv && canCall(rfv, "currentPageIndex") && canCall(rfv, "firstIconPageIndex")) {
-      const curIdx = toSafeNumber(safeCall(rfv, "currentPageIndex"), NaN);
-      const firstIdx = toSafeNumber(safeCall(rfv, "firstIconPageIndex"), NaN);
-      if (Number.isFinite(curIdx) && Number.isFinite(firstIdx) && curIdx !== firstIdx) {
-        if (curIdx < firstIdx) {
-          return { visible: false, reason: "today:pageIndex(" + curIdx + "<" + firstIdx + ")" };
-        }
-        return { visible: false, reason: "page2+:pageIndex(" + curIdx + "!=" + firstIdx + ")" };
-      }
-    }
-
-    return { visible: true, reason: "home-page1" };
+    return { visible: true, reason: predictiveReturn ? "home-page1:predictive" : "home-page1" };
   }, { visible: true, reason: "eval-fallback" });
 }
 
@@ -921,9 +957,33 @@ function isTargetRootFolder(obj) {
 }
 
 // Discrete Home Screen scroll / page transition handlers (1-shot per gesture; ZERO per-frame work)
+function predictWillLandOnPage1(sv, velocity) {
+  if (!sv) return false;
+  return safe("predictPage1", () => {
+    const off = safeCall(sv, "contentOffset");
+    if (!Array.isArray(off) || off.length < 2 || !Number.isFinite(off[0])) return false;
+    const ox = off[0];
+    const sb = safeCall(sv, "bounds");
+    const pageW = (isValidRect(sb) && sb[2] > 100) ? sb[2] : ((device && device.width) || 390);
+    const vx = (Array.isArray(velocity) && velocity.length >= 1 && Number.isFinite(velocity[0])) ? velocity[0] : 0;
+    const dist = ox - page1X;
+
+    // Flicking right from Page 2 back toward Page 1
+    if (dist > 12 && dist <= pageW * 1.15 && vx < -0.12) return true;
+    // Flicking left from Today View back toward Page 1
+    if (dist < -12 && dist >= -pageW * 1.15 && vx > 0.12) return true;
+    // Slow release past halfway into Page 1
+    if (Math.abs(dist) < pageW * 0.48 && Math.abs(vx) <= 0.18) return true;
+    // Rubber-band snap back onto Page 1
+    if (Math.abs(dist) < pageW * 0.35 && ((dist >= 0 && vx <= 0.20) || (dist <= 0 && vx >= -0.20))) return true;
+    return false;
+  }, false);
+}
+
 function onHomeDragBegan(trigger) {
   if (!active || !cardView || isScrubbing) return;
   const token = ++homeDragToken;
+  predictiveShowUntilMs = 0;
   isHomeDragging = true;
   applyCardPageVisibility(trigger, true);
 
@@ -936,19 +996,44 @@ function onHomeDragBegan(trigger) {
     );
     if (!stillMoving) {
       isHomeDragging = false;
+      predictiveShowUntilMs = 0;
       reconcileStaleOverlayFlags();
       applyCardPageVisibility("drag-watchdog", true);
     }
   });
 }
 
+function onHomeWillEndDragging(trigger, sv, velocity) {
+  if (!active || !cardView || isScrubbing) return;
+  if (!predictWillLandOnPage1(sv, velocity)) return;
+
+  // Target is confirmed to be Page 1: start snappy 0.13s fade-in IMMEDIATELY without waiting for deceleration!
+  const token = ++homeDragToken;
+  isHomeDragging = false;
+  overlayFlags.today = false;
+  overlayFlags.library = false;
+  predictiveShowUntilMs = Date.now() + 650;
+  dismissingOverlayUntilMs.today = Date.now() + 550;
+  dismissingOverlayUntilMs.library = Date.now() + 550;
+  applyCardPageVisibility(trigger + "->page1", true);
+
+  // Reconcile after deceleration finishes in case user cancelled or landed elsewhere
+  after(0.70, () => {
+    if (!active || token !== homeDragToken) return;
+    predictiveShowUntilMs = 0;
+    reconcileStaleOverlayFlags();
+    applyCardPageVisibility("predictive-verify", true);
+  });
+}
+
 function onHomeDragEnded(trigger, willDecelerate) {
   if (!active || !cardView) return;
   if (willDecelerate) {
+    // If predictive return already started fading in on WillEndDragging, do not cancel it; just verify later
     const token = ++homeDragToken;
-    // Safety fallback if momentum ends without firing DidEndDecelerating (e.g. rubber-band bounce)
     after(0.75, () => {
-      if (!active || token !== homeDragToken || !isHomeDragging) return;
+      if (!active || token !== homeDragToken) return;
+      predictiveShowUntilMs = 0;
       const stillMoving = homeScrollView && (
         (canCall(homeScrollView, "isDragging") && !!safeCall(homeScrollView, "isDragging")) ||
         (canCall(homeScrollView, "isDecelerating") && !!safeCall(homeScrollView, "isDecelerating"))
@@ -963,6 +1048,7 @@ function onHomeDragEnded(trigger, willDecelerate) {
   }
 
   isHomeDragging = false;
+  predictiveShowUntilMs = 0;
   homeDragToken++;
   reconcileStaleOverlayFlags();
   applyCardPageVisibility(trigger, true);
@@ -971,6 +1057,7 @@ function onHomeDragEnded(trigger, willDecelerate) {
 function onPageIndexChanged(trigger) {
   if (!active || !cardView) return;
   isHomeDragging = false;
+  predictiveShowUntilMs = 0;
   homeDragToken++;
   reconcileStaleOverlayFlags();
   applyCardPageVisibility(trigger, true);
@@ -979,6 +1066,36 @@ function onPageIndexChanged(trigger) {
     reconcileStaleOverlayFlags();
     applyCardPageVisibility(trigger + "+settle", true);
   });
+}
+
+function onOverlayWillAppear(flagName, trigger) {
+  overlayFlags[flagName] = true;
+  dismissingOverlayUntilMs[flagName] = 0;
+  predictiveShowUntilMs = 0;
+  if (active) applyCardPageVisibility(trigger, true);
+}
+
+function onOverlayWillDisappear(flagName, trigger) {
+  overlayFlags[flagName] = false;
+  dismissingOverlayUntilMs[flagName] = Date.now() + 550;
+  if (!active) return;
+  reconcileStaleOverlayFlags();
+  applyCardPageVisibility(trigger, true);
+  // Verify after dismissal animation completes in case an interactive gesture was cancelled
+  after(0.60, () => {
+    if (!active) return;
+    dismissingOverlayUntilMs[flagName] = 0;
+    reconcileStaleOverlayFlags();
+    applyCardPageVisibility(trigger + "+verify", true);
+  });
+}
+
+function onOverlayDidDisappear(flagName, trigger) {
+  overlayFlags[flagName] = false;
+  dismissingOverlayUntilMs[flagName] = 0;
+  if (!active) return;
+  reconcileStaleOverlayFlags();
+  applyCardPageVisibility(trigger, true);
 }
 
 // Clear potentially stale hook flags after interactive swipe cancellation or folder close
@@ -1095,18 +1212,13 @@ function syncProgressTimerState() {
         return;
       }
       renderProgressOnly();
-      // Gently vary 2 bars every 3 seconds for organic musical phrasing (uses proven-safe CABasicAnimation)
-      eqPhraseTick++;
-      if (eqAnimating && (eqPhraseTick % 3 === 0)) {
-        modulateEqualizerPhrase();
-      }
     });
   } else if (!shouldTick && progressTimerStop) {
     stopProgressTimer();
   }
 
-  // Only start equalizer after confirmed playback (mediaState.isPlaying === true && hasTrack)
-  syncEqualizerState(active && mediaState.hasTrack && mediaState.isPlaying && visible);
+  // Only run musical equalizer timer when playing + visible + not scrubbing (0% CPU otherwise)
+  syncEqualizerState(active && mediaState.hasTrack && mediaState.isPlaying && visible && !isScrubbing);
 }
 
 // ---------------- MediaRemote C bridge setup (already-loaded symbols only; no dlopen) ----------------
@@ -1276,9 +1388,8 @@ function applyMediaInfo(info, apiName, mcHint) {
     if (nextTrackKey && nextTrackKey !== eqAppliedTrackKey) {
       eqAppliedTrackKey = nextTrackKey;
       eqTrackSeed = hashString(nextTrackKey);
-      if (eqAnimating) {
-        eqAnimating = false;
-      }
+      eqStep = 0;
+      eqEnergy = 0.58;
     }
     updateAutoHideState("media-update", true);
     log("[UI] Media UI & equalizer update complete");
@@ -1907,6 +2018,10 @@ function registerObserversAndHooks() {
         orig();
         if (isTargetHomeScrollView(sv)) onHomeDragBegan(c + ".scrollViewWillBeginDragging:");
       });
+      tryHook(c, "scrollViewWillEndDragging:withVelocity:targetContentOffset:", (self, orig, sv, velocity) => {
+        orig();
+        if (isTargetHomeScrollView(sv)) onHomeWillEndDragging(c + ".scrollViewWillEndDragging:", sv, velocity);
+      });
       tryHook(c, "scrollViewDidEndDragging:willDecelerate:", (self, orig, sv, decel) => {
         orig();
         if (isTargetHomeScrollView(sv)) onHomeDragEnded(c + ".scrollViewDidEndDragging:", !!decel);
@@ -1945,22 +2060,9 @@ function registerObserversAndHooks() {
       });
     }
 
-    // 3. Instant Folder open / close hooks
-    const onFolderOpen = (trig) => {
-      overlayFlags.folder = true;
-      if (active) applyCardPageVisibility(trig, true);
-    };
-    const onFolderClose = (trig) => {
-      overlayFlags.folder = false;
-      if (!active) return;
-      reconcileStaleOverlayFlags();
-      applyCardPageVisibility(trig, true);
-      after(0.08, () => {
-        if (!active) return;
-        reconcileStaleOverlayFlags();
-        applyCardPageVisibility(trig + "+settle", true);
-      });
-    };
+    // 3. Instant Folder open / close hooks (predictive show on close/viewWillDisappear)
+    const onFolderOpen = (trig) => onOverlayWillAppear("folder", trig);
+    const onFolderClose = (trig) => onOverlayWillDisappear("folder", trig);
 
     for (const sel of [
       "openFolderIcon:location:animated:withCompletion:",
@@ -2009,106 +2111,70 @@ function registerObserversAndHooks() {
       });
       tryHook(folderCls, "viewDidDisappear:", (self, orig) => {
         orig();
-        if (!isKindOf(self, "SBRootFolderController")) onFolderClose(folderCls + ".viewDidDisappear:");
+        if (!isKindOf(self, "SBRootFolderController")) onOverlayDidDisappear("folder", folderCls + ".viewDidDisappear:");
       });
     }
 
-    // 4. Discrete Today View overlay hooks (no per-frame progress hooks)
+    // 4. Discrete Today View overlay hooks (predictive show on viewWillDisappear / dismiss)
     for (const todayCls of ["SBTodayViewController", "SBHTodayViewController", "SBHOverlayTodayViewController"]) {
       tryHook(todayCls, "viewWillAppear:", (self, orig) => {
         orig();
-        overlayFlags.today = true;
-        if (active) applyCardPageVisibility(todayCls + ".viewWillAppear:", true);
+        onOverlayWillAppear("today", todayCls + ".viewWillAppear:");
       });
       tryHook(todayCls, "viewWillDisappear:", (self, orig) => {
         orig();
-        overlayFlags.today = false;
-        if (active) {
-          reconcileStaleOverlayFlags();
-          applyCardPageVisibility(todayCls + ".viewWillDisappear:", true);
-        }
+        onOverlayWillDisappear("today", todayCls + ".viewWillDisappear:");
       });
       tryHook(todayCls, "viewDidDisappear:", (self, orig) => {
         orig();
-        overlayFlags.today = false;
-        if (active) {
-          reconcileStaleOverlayFlags();
-          applyCardPageVisibility(todayCls + ".viewDidDisappear:", true);
-        }
+        onOverlayDidDisappear("today", todayCls + ".viewDidDisappear:");
       });
     }
     tryHook("SBIconController", "presentTodayViewOverlayAnimated:", (self, orig) => {
       orig();
-      overlayFlags.today = true;
-      if (active) applyCardPageVisibility("SBIconController.presentTodayViewOverlay", true);
+      onOverlayWillAppear("today", "SBIconController.presentTodayViewOverlay");
     });
     tryHook("SBIconController", "dismissTodayViewOverlayAnimated:", (self, orig) => {
       orig();
-      overlayFlags.today = false;
-      if (active) {
-        reconcileStaleOverlayFlags();
-        applyCardPageVisibility("SBIconController.dismissTodayViewOverlay", true);
-      }
+      onOverlayWillDisappear("today", "SBIconController.dismissTodayViewOverlay");
     });
     tryHook("SBRootFolderController", "setTodayViewVisible:", (self, orig, vis) => {
       orig();
-      overlayFlags.today = !!vis;
-      if (active) {
-        reconcileStaleOverlayFlags();
-        applyCardPageVisibility("SBRootFolderController.setTodayViewVisible:", true);
-      }
+      if (vis) onOverlayWillAppear("today", "SBRootFolderController.setTodayViewVisible:1");
+      else onOverlayWillDisappear("today", "SBRootFolderController.setTodayViewVisible:0");
     });
 
-    // 5. Discrete App Library hooks
+    // 5. Discrete App Library hooks (predictive show on viewWillDisappear / dismiss)
     tryHook("SBHLibraryViewController", "viewWillAppear:", (self, orig) => {
       orig();
-      overlayFlags.library = true;
-      if (active) applyCardPageVisibility("SBHLibraryViewController.viewWillAppear:", true);
+      onOverlayWillAppear("library", "SBHLibraryViewController.viewWillAppear:");
     });
     tryHook("SBHLibraryViewController", "viewWillDisappear:", (self, orig) => {
       orig();
-      overlayFlags.library = false;
-      if (active) {
-        reconcileStaleOverlayFlags();
-        applyCardPageVisibility("SBHLibraryViewController.viewWillDisappear:", true);
-      }
+      onOverlayWillDisappear("library", "SBHLibraryViewController.viewWillDisappear:");
     });
     tryHook("SBHLibraryViewController", "viewDidDisappear:", (self, orig) => {
       orig();
-      overlayFlags.library = false;
-      if (active) {
-        reconcileStaleOverlayFlags();
-        applyCardPageVisibility("SBHLibraryViewController.viewDidDisappear:", true);
-      }
+      onOverlayDidDisappear("library", "SBHLibraryViewController.viewDidDisappear:");
     });
     tryHook("SBHModalLibraryPresenter", "presentLibraryAnimated:completion:", (self, orig) => {
       orig();
-      overlayFlags.library = true;
-      if (active) applyCardPageVisibility("SBHModalLibraryPresenter.presentLibrary", true);
+      onOverlayWillAppear("library", "SBHModalLibraryPresenter.presentLibrary");
     });
     tryHook("SBHModalLibraryPresenter", "dismissLibraryAnimated:completion:", (self, orig) => {
       orig();
-      overlayFlags.library = false;
-      if (active) {
-        reconcileStaleOverlayFlags();
-        applyCardPageVisibility("SBHModalLibraryPresenter.dismissLibrary", true);
-      }
+      onOverlayWillDisappear("library", "SBHModalLibraryPresenter.dismissLibrary");
     });
     tryHook("SBHIconManager", "presentModalLibraryViewControllerAnimated:", (self, orig) => {
       orig();
-      overlayFlags.library = true;
-      if (active) applyCardPageVisibility("SBHIconManager.presentModalLibrary", true);
+      onOverlayWillAppear("library", "SBHIconManager.presentModalLibrary");
     });
     tryHook("SBHIconManager", "dismissModalLibraryViewControllerAnimated:", (self, orig) => {
       orig();
-      overlayFlags.library = false;
-      if (active) {
-        reconcileStaleOverlayFlags();
-        applyCardPageVisibility("SBHIconManager.dismissModalLibrary", true);
-      }
+      onOverlayWillDisappear("library", "SBHIconManager.dismissModalLibrary");
     });
 
-    // 6. Discrete Spotlight / Search hooks
+    // 6. Discrete Spotlight / Search hooks (predictive show on viewWillDisappear!)
     for (const spotCls of [
       "SBSpotlightMultiplexingViewController",
       "SPUIRemoteSearchViewController",
@@ -2117,16 +2183,15 @@ function registerObserversAndHooks() {
     ]) {
       tryHook(spotCls, "viewWillAppear:", (self, orig) => {
         orig();
-        overlayFlags.spotlight = true;
-        if (active) applyCardPageVisibility(spotCls + ".viewWillAppear:", true);
+        onOverlayWillAppear("spotlight", spotCls + ".viewWillAppear:");
+      });
+      tryHook(spotCls, "viewWillDisappear:", (self, orig) => {
+        orig();
+        onOverlayWillDisappear("spotlight", spotCls + ".viewWillDisappear:");
       });
       tryHook(spotCls, "viewDidDisappear:", (self, orig) => {
         orig();
-        overlayFlags.spotlight = false;
-        if (active) {
-          reconcileStaleOverlayFlags();
-          applyCardPageVisibility(spotCls + ".viewDidDisappear:", true);
-        }
+        onOverlayDidDisappear("spotlight", spotCls + ".viewDidDisappear:");
       });
     }
 
@@ -2248,11 +2313,12 @@ function isLightStyle(choice) {
 
 function isDarkStyle(choice) {
   return choice === "Liquid Glass" || choice === "Liquid Glass Clear" ||
-    choice === "Dark Ultra Thin" || choice === "Dark Thin";
+    choice === "Liquid Glass Regular" || choice === "Dark Ultra Thin" || choice === "Dark Thin";
 }
 
 function wantsGlassBackdrop(choice) {
-  return choice === "Liquid Glass" || choice === "Liquid Glass Clear" || choice === "Dark Ultra Thin";
+  return choice === "Liquid Glass" || choice === "Liquid Glass Clear" ||
+    choice === "Liquid Glass Regular" || choice === "Dark Ultra Thin";
 }
 
 function makeColor(choice, role) {
@@ -2299,13 +2365,11 @@ function makeColor(choice, role) {
     return safeCall(UIColor, "colorWithWhite:alpha:", light ? 0.06 : 1.0, UI.sideButtonAlpha);
   }
   if (role === "scrim") {
-    // Keep UIGlassEffect & MTMaterialView crystal clear so wallpaper color shines through natively
-    if (activeMaterialKind === "UIGlassEffect" || activeMaterialKind === "MTMaterialView") {
-      return safeCall(UIColor, "clearColor");
+    // Keep UIGlassEffect, MTMaterialView & UltraThin blur crystal clear (zero muddy dark slab!)
+    if (choice === "Dark Thin" && activeMaterialKind === "UIBlurEffect") {
+      return safeCall(UIColor, "colorWithWhite:alpha:", 0.0, UI.darkThinScrimAlpha);
     }
-    return isDarkStyle(choice)
-      ? safeCall(UIColor, "colorWithWhite:alpha:", 0.0, UI.darkScrimAlpha)
-      : safeCall(UIColor, "clearColor");
+    return safeCall(UIColor, "clearColor");
   }
   return safeCall(UIColor, "clearColor");
 }
@@ -2341,11 +2405,12 @@ function configureBackdropLayer(view, w, h, cornerRadius) {
 //   3. UIBlurEffect (SystemUltraThinMaterialDark / chosen style) fallback
 function createBackdropView(choice, w, h, cornerRadius) {
   if (wantsGlassBackdrop(choice)) {
-    // Tier 1: iOS 26/27 UIGlassEffect
+    // Tier 1: iOS 26/27 UIGlassEffect (prefer Clear for maximum wallpaper transparency)
     const glassView = safe("UIGlassEffect", () => {
       const UIGlass = safeClass("UIGlassEffect");
       if (!UIGlass) return null;
-      const desiredStyle = choice === "Liquid Glass Clear" ? 1 : 0; // 0 = Regular, 1 = Clear
+      // 1 = Clear (ultra-transparent Liquid Glass), 0 = Regular (slightly frostier adaptive glass)
+      const desiredStyle = (choice === "Liquid Glass Regular" || choice === "Dark Ultra Thin") ? 0 : 1;
       let eff = null;
       let usedStyle = "init";
       if (canCall(UIGlass, "effectWithStyle:")) {
@@ -2362,10 +2427,12 @@ function createBackdropView(choice, w, h, cornerRadius) {
       }
       if (!eff) return null;
       if (canCall(eff, "setInteractive:")) safeCall(eff, "setInteractive:", false);
+      // Keep tintColor nil so no muddy dark veil dims the wallpaper
+      if (canCall(eff, "setTintColor:")) safeCall(eff, "setTintColor:", null);
       const bv = safeAllocInit("UIVisualEffectView", "initWithEffect:", eff);
       if (!bv) return null;
       configureBackdropLayer(bv, w, h, cornerRadius);
-      log("Material selected: UIGlassEffect (style=" + usedStyle + ", choice=" + choice + ")");
+      log("Material selected: UIGlassEffect (style=" + usedStyle + ", tint=nil, choice=" + choice + ")");
       return bv;
     }, null);
     if (glassView) return { view: glassView, kind: "UIGlassEffect" };
@@ -2491,17 +2558,35 @@ function applySoftShadow(view, width, height, radius, opacity, blurRadius, offse
   });
 }
 
-// Top-edge-only delicate Liquid Glass highlight (0.5pt):
-// Catches overhead light strictly along the top arc & fades completely to 0 on sides/bottom.
-// Never falls back to a uniform 4-sided box outline.
+function applyMicroTextShadow(view, enabled) {
+  if (!view) return;
+  safe("microShadow", () => {
+    const layer = safeCall(view, "layer");
+    if (!layer) return;
+    if (!enabled) {
+      safeCall(layer, "setShadowOpacity:", 0.0);
+      return;
+    }
+    const UIColor = safeClass("UIColor");
+    const black = UIColor ? safeCall(UIColor, "blackColor") : null;
+    const cgBlack = black ? safeCall(black, "CGColor") : null;
+    if (cgBlack) safeCall(layer, "setShadowColor:", cgBlack);
+    safeCall(layer, "setShadowOpacity:", UI.textShadowOpacity);
+    safeCall(layer, "setShadowRadius:", UI.textShadowRadius);
+    safeCall(layer, "setShadowOffset:", [0, UI.textShadowOffsetY]);
+    safeCall(layer, "setMasksToBounds:", false);
+  });
+}
+
+// Refined 0.5pt Liquid Glass specular rim:
+// Luminous along top edge & upper corners (alpha 0.26 -> 0.14), tapering softly to 0.04 at bottom
+// so clear glass maintains crisp definition against bright & dark wallpapers without a heavy box outline.
 function updateSpecularRim(w, h, cornerRadius, choice) {
   if (!glassBody) return;
   const glassLayer = safeCall(glassBody, "layer");
   if (!glassLayer) return;
-  // Always ensure no flat 4-sided border is drawn on glassBody
   safeCall(glassLayer, "setBorderWidth:", 0);
 
-  const usingNativeGlass = activeMaterialKind === "UIGlassEffect";
   const builtGradient = safe("specularRim", () => {
     const UIColor = safeClass("UIColor");
     const CAGradient = safeClass("CAGradientLayer");
@@ -2510,12 +2595,10 @@ function updateSpecularRim(w, h, cornerRadius, choice) {
 
     const light = isLightStyle(choice);
     const white = light ? 0.0 : 1.0;
-    const topA = light ? 0.14 : (usingNativeGlass ? UI.rimTopAlphaGlass : UI.rimTopAlphaDark);
-    const midA = light ? 0.04 : (usingNativeGlass ? 0.04 : UI.rimUpperMidAlphaDark);
-    const c1 = safeCall(UIColor, "colorWithWhite:alpha:", white, topA);
-    const c2 = safeCall(UIColor, "colorWithWhite:alpha:", white, midA);
-    const c3 = safeCall(UIColor, "colorWithWhite:alpha:", white, UI.rimLowerMidAlphaDark);
-    const c4 = safeCall(UIColor, "colorWithWhite:alpha:", white, UI.rimBottomAlphaDark);
+    const c1 = safeCall(UIColor, "colorWithWhite:alpha:", white, light ? 0.16 : UI.rimTopAlpha);
+    const c2 = safeCall(UIColor, "colorWithWhite:alpha:", white, light ? 0.08 : UI.rimCornerAlpha);
+    const c3 = safeCall(UIColor, "colorWithWhite:alpha:", white, light ? 0.04 : UI.rimMidAlpha);
+    const c4 = safeCall(UIColor, "colorWithWhite:alpha:", white, light ? 0.02 : UI.rimBottomAlpha);
     const cg1 = c1 ? safeCall(c1, "CGColor") : null;
     const cg2 = c2 ? safeCall(c2, "CGColor") : null;
     const cg3 = c3 ? safeCall(c3, "CGColor") : null;
@@ -2533,7 +2616,7 @@ function updateSpecularRim(w, h, cornerRadius, choice) {
       if (!rimGradientLayer) return false;
       safeCall(rimGradientLayer, "setStartPoint:", [0.5, 0.0]);
       safeCall(rimGradientLayer, "setEndPoint:", [0.5, 1.0]);
-      safeCall(rimGradientLayer, "setLocations:", [0.0, 0.14, 0.34, 1.0]);
+      safeCall(rimGradientLayer, "setLocations:", [0.0, 0.22, 0.62, 1.0]);
       safeCall(rimGradientLayer, "setZPosition:", 999);
       safeCall(glassLayer, "addSublayer:", rimGradientLayer);
     }
@@ -2576,7 +2659,7 @@ function updateSpecularRim(w, h, cornerRadius, choice) {
       const inset = Math.round(cornerRadius * 0.72);
       const lineW = Math.max(20, w - inset * 2);
       safeCall(topHighlightView, "setFrame:", [inset, 0.5, lineW, UI.rimWidth]);
-      const alpha = isLightStyle(choice) ? 0.12 : (usingNativeGlass ? 0.12 : UI.topHighlightFallbackAlpha);
+      const alpha = isLightStyle(choice) ? 0.14 : UI.topHighlightFallbackAlpha;
       const c = safeCall(UIColor, "colorWithWhite:alpha:", isLightStyle(choice) ? 0.0 : 1.0, alpha);
       if (c) safeCall(topHighlightView, "setBackgroundColor:", c);
       safeCall(topHighlightView, "setHidden:", false);
@@ -2584,33 +2667,53 @@ function updateSpecularRim(w, h, cornerRadius, choice) {
   }
 }
 
-// ---------------- Safe GPU 6-bar Equalizer (proven CABasicAnimation + organic phrase variation) ----------------
+// ---------------- Organic Musical-Envelope 6-bar Equalizer (0% idle CPU, zero private MediaControls) ----------------
 function equalizerWidth() {
   return Math.ceil(UI.eqBarCount * UI.eqBarWidth + (UI.eqBarCount - 1) * UI.eqBarGap);
 }
 
-function setEqBarsResting(useStaticHeights, animate) {
+function stopEqualizerTimer() {
+  if (eqTimerStop) {
+    safe("stopEqTimer", () => eqTimerStop());
+    eqTimerStop = null;
+  }
+}
+
+function eqRand(step, salt) {
+  let x = ((eqTrackSeed || 1337) ^ Math.imul(step + 1, 2654435761) ^ Math.imul(salt + 17, 2246822519)) >>> 0;
+  x ^= x >>> 13;
+  x = Math.imul(x, 1274126177) >>> 0;
+  x ^= x >>> 16;
+  return (x & 0xFFFF) / 65536;
+}
+
+function applyEqBarHeights(heights, duration, targetAlpha, animated) {
   if (!eqBars.length) return;
-  safe("eqResting", () => {
-    const UIV = animate ? safeClass("UIView") : null;
+  safe("eqApplyHeights", () => {
+    const UIV = animated ? safeClass("UIView") : null;
     const canUIAnim = !!(UIV && canCall(UIV, "beginAnimations:context:") &&
       canCall(UIV, "setAnimationDuration:") && canCall(UIV, "commitAnimations"));
     if (canUIAnim) {
       safeCall(UIV, "beginAnimations:context:", null, null);
-      safeCall(UIV, "setAnimationDuration:", UI.eqPauseAnimDuration);
+      safeCall(UIV, "setAnimationDuration:", duration);
+      if (canCall(UIV, "setAnimationBeginsFromCurrentState:")) {
+        safeCall(UIV, "setAnimationBeginsFromCurrentState:", true);
+      }
+      if (canCall(UIV, "setAnimationCurve:")) {
+        safeCall(UIV, "setAnimationCurve:", 2); // UIViewAnimationCurveEaseOut (crisp attack, smooth settle)
+      }
     }
     const cy = UI.eqHeight / 2;
     for (let i = 0; i < eqBars.length; i++) {
       const bar = eqBars[i];
       if (!bar) continue;
-      const spec = UI.eqBarsSpec[i] || UI.eqBarsSpec[0];
-      const h = useStaticHeights ? spec.restH : UI.eqDotHeight;
+      const h = heights[i] !== undefined ? heights[i] : UI.eqDotHeight;
       const cx = i * (UI.eqBarWidth + UI.eqBarGap) + UI.eqBarWidth / 2;
       safeCall(bar, "setBounds:", [0, 0, UI.eqBarWidth, h]);
       safeCall(bar, "setCenter:", [cx, cy]);
     }
-    if (eqContainer) {
-      safeCall(eqContainer, "setAlpha:", useStaticHeights ? UI.eqAlphaPlaying : UI.eqAlphaPaused);
+    if (eqContainer && typeof targetAlpha === "number") {
+      safeCall(eqContainer, "setAlpha:", targetAlpha);
     }
     if (canUIAnim) {
       safeCall(UIV, "commitAnimations");
@@ -2618,56 +2721,85 @@ function setEqBarsResting(useStaticHeights, animate) {
   });
 }
 
-function applySafeBarAnimation(bar, spec, barIndex, phraseStep) {
-  const layer = safeCall(bar, "layer");
-  if (!layer || !canCall(layer, "addAnimation:forKey:")) return false;
-  const CABasic = safeClass("CABasicAnimation");
-  if (!CABasic || !canCall(CABasic, "animationWithKeyPath:")) return false;
-
-  const anim = safeCall(CABasic, "animationWithKeyPath:", "bounds.size.height");
-  if (!anim) return false;
-
-  const seed = (eqTrackSeed || 1337) + phraseStep * 97 + barIndex * 31;
-  // Subtle musical dynamics per phrase: amplitude varies 75%..100%, tempo 88%..115%
-  const ampScale = 0.75 + ((seed % 26) / 100);
-  const durScale = 0.88 + (((seed >>> 3) % 28) / 100);
-  const lowH = spec.minH + (((seed >>> 5) % 15) / 10);
-  const highH = Math.max(lowH + 2.5, spec.minH + (spec.maxH - spec.minH) * ampScale);
-  const duration = Number((spec.baseDuration * durScale).toFixed(2));
-  const phase = Number((spec.phase + (((seed >>> 2) % 35) / 100)).toFixed(2));
-
-  safeCall(anim, "setFromValue:", makeNSNumber(lowH));
-  safeCall(anim, "setToValue:", makeNSNumber(highH));
-  safeCall(anim, "setDuration:", duration);
-  safeCall(anim, "setAutoreverses:", true);
-  safeCall(anim, "setRepeatCount:", 1e20);
-  safeCall(anim, "setRemovedOnCompletion:", false);
-  safeCall(anim, "setTimeOffset:", phase);
-
-  const CAMTF = safeClass("CAMediaTimingFunction");
-  if (CAMTF) {
-    const ease = safeCall(CAMTF, "functionWithName:", "easeInEaseOut");
-    if (ease) safeCall(anim, "setTimingFunction:", ease);
+function setEqBarsToDots(animate) {
+  const dots = [];
+  for (let i = 0; i < UI.eqBarCount; i++) {
+    eqBarHeights[i] = UI.eqDotHeight;
+    dots.push(UI.eqDotHeight);
   }
-
-  safeCall(layer, "removeAnimationForKey:", EQ_ANIM_KEY);
-  safeCall(layer, "addAnimation:forKey:", anim, EQ_ANIM_KEY);
-  return true;
+  applyEqBarHeights(dots, UI.eqPauseAnimDuration, UI.eqAlphaPaused, animate);
 }
 
-// Gently vary 2 bars every 3s while playing so the 6-bar silhouette breathes organically
-function modulateEqualizerPhrase() {
-  if (!eqAnimating || !eqBars.length || !mediaState.isPlaying || !isCardVisible) return;
-  safe("eqModulate", () => {
-    const step = Math.floor(eqPhraseTick / 3);
-    const i1 = (step * 2) % eqBars.length;
-    const i2 = (i1 + 3) % eqBars.length;
-    for (const idx of [i1, i2]) {
-      const bar = eqBars[idx];
-      const spec = UI.eqBarsSpec[idx] || UI.eqBarsSpec[0];
-      if (bar) applySafeBarAnimation(bar, spec, idx, step);
-    }
-  });
+// One musical envelope step (~0.16s): models phrase accents, micro-breaths, band profiles, and neighbor wave coupling.
+function stepEqualizerEnvelope() {
+  if (!active || !eqAnimating || !mediaState.hasTrack || !mediaState.isPlaying || !isHomeScreenVisible() || isScrubbing) {
+    syncEqualizerState(false);
+    return;
+  }
+
+  const seed = eqTrackSeed || 1337;
+  const step = eqStep++;
+  const phraseLen = 12 + (seed % 7); // 12..18 steps (~1.9..2.9s per musical phrase)
+  const beatPos = step % phraseLen;
+  const halfBar = Math.floor(phraseLen / 2);
+  const phraseIndex = Math.floor(step / phraseLen);
+
+  // Macro intensity curve: alternates fuller choruses and gentler verses slowly
+  const macroWave = 0.72 + 0.28 * Math.sin(phraseIndex * 0.9 + (seed % 11));
+  const rBeat = eqRand(step, 1);
+
+  // Phrase envelope: strong downbeat attack, secondary mid-bar accent, brief quiet breath at phrase tail
+  let targetEnergy;
+  if (beatPos === 0) {
+    targetEnergy = (0.82 + rBeat * 0.18) * macroWave;
+  } else if (beatPos === halfBar) {
+    targetEnergy = (0.68 + rBeat * 0.24) * macroWave;
+  } else if (beatPos === phraseLen - 1 || (beatPos === halfBar - 1 && rBeat < 0.45)) {
+    // Brief quiet dip / breath before next phrase
+    targetEnergy = 0.18 + rBeat * 0.18;
+  } else if ((beatPos % 2) === 0) {
+    targetEnergy = (0.50 + rBeat * 0.34) * macroWave;
+  } else {
+    targetEnergy = (0.30 + rBeat * 0.38) * macroWave;
+  }
+
+  // Asymmetric attack / release on global musical energy
+  const envBlend = targetEnergy > eqEnergy ? 0.80 : 0.48;
+  eqEnergy = eqEnergy + (targetEnergy - eqEnergy) * envBlend;
+
+  // Per-band raw excitation with slow travelling wave across bars
+  const seedPhase = (seed % 628) / 100;
+  const waveSpeed = 0.46 + ((seed >>> 4) % 24) / 100;
+  const raw = [];
+  for (let i = 0; i < UI.eqBarCount; i++) {
+    const spec = UI.eqBarsSpec[i] || UI.eqBarsSpec[0];
+    const travel = 0.5 + 0.5 * Math.sin(step * waveSpeed + spec.phase + seedPhase);
+    const sparkle = eqRand(step, i + 10);
+    // Blend travelling wave + per-band transient + global phrase energy
+    const exc = Math.min(1.0, Math.max(0.05, eqEnergy * (0.45 + 0.35 * travel + 0.35 * sparkle) * spec.gain));
+    raw.push(exc);
+  }
+
+  // 3-tap neighbor correlation so adjacent bars undulate together like a real FFT spectrum
+  const nextHeights = [];
+  let deltaSum = 0;
+  for (let i = 0; i < UI.eqBarCount; i++) {
+    const spec = UI.eqBarsSpec[i] || UI.eqBarsSpec[0];
+    const left = i > 0 ? raw[i - 1] : raw[i];
+    const right = i + 1 < UI.eqBarCount ? raw[i + 1] : raw[i];
+    const coupled = 0.60 * raw[i] + 0.20 * left + 0.20 * right;
+    const goalH = spec.minH + coupled * (spec.maxH - spec.minH);
+    const prevH = eqBarHeights[i] !== undefined ? eqBarHeights[i] : UI.eqDotHeight;
+    // Fast attack upward, smooth musical release downward
+    const blend = goalH > prevH ? 0.84 : 0.56;
+    const h = Number((prevH + (goalH - prevH) * blend).toFixed(2));
+    deltaSum += (h - prevH);
+    eqBarHeights[i] = h;
+    nextHeights.push(h);
+  }
+
+  const dur = deltaSum >= 0 ? UI.eqAttackDuration : UI.eqReleaseDuration;
+  applyEqBarHeights(nextHeights, dur, UI.eqAlphaPlaying, true);
 }
 
 function syncEqualizerState(shouldAnimate) {
@@ -2676,31 +2808,26 @@ function syncEqualizerState(shouldAnimate) {
   if (want === eqAnimating) return;
 
   if (want) {
-    let animatedCount = 0;
-    safe("eqStart", () => {
-      setEqBarsResting(true, false);
-      for (let i = 0; i < eqBars.length; i++) {
-        const bar = eqBars[i];
-        const spec = UI.eqBarsSpec[i] || UI.eqBarsSpec[0];
-        if (bar && applySafeBarAnimation(bar, spec, i, 0)) animatedCount++;
-      }
-      if (eqContainer) safeCall(eqContainer, "setAlpha:", UI.eqAlphaPlaying);
-    });
     eqAnimating = true;
-    eqPhraseTick = 0;
-    if (animatedCount === 0) {
-      log("WARN: CoreAnimation equalizer unavailable; using static 6-bar fallback");
-    }
-  } else {
-    safe("eqStop", () => {
+    // Clear any stale layer animations before driving smooth envelope updates
+    safe("eqClearLayers", () => {
       for (const bar of eqBars) {
         if (!bar) continue;
         const layer = safeCall(bar, "layer");
         if (layer) safeCall(layer, "removeAnimationForKey:", EQ_ANIM_KEY);
       }
-      setEqBarsResting(false, true);
     });
+    // Immediate first beat so waveform wakes up right away on play
+    stepEqualizerEnvelope();
+    stopEqualizerTimer();
+    eqTimerStop = every(UI.eqTickInterval, () => stepEqualizerEnvelope());
+  } else {
     eqAnimating = false;
+    stopEqualizerTimer();
+    // When paused or stopped, collapse smoothly to native 3pt resting dots
+    if (!mediaState.isPlaying || !mediaState.hasTrack) {
+      setEqBarsToDots(true);
+    }
   }
 }
 
@@ -2855,6 +2982,7 @@ function handleScrubGesture(gesture) {
 
     if (state === 1) { // UIGestureRecognizerStateBegan (fires immediately on touch-down)
       isScrubbing = true;
+      syncEqualizerState(false); // 0% equalizer CPU while scrubbing
       const r = scrubRatioFromGesture(gesture);
       if (r !== null) scrubRatio = r;
       setProgressBarExpanded(true, true);
@@ -2879,11 +3007,13 @@ function handleScrubGesture(gesture) {
       isScrubbing = false;
       setProgressBarExpanded(false, true);
       seekToPlaybackPosition(targetSec);
+      syncProgressTimerState();
     } else if (state === 4 || state === 5) { // Cancelled / Failed
       if (isScrubbing) {
         isScrubbing = false;
         setProgressBarExpanded(false, true);
         renderProgressOnly();
+        syncProgressTimerState();
       }
     }
   });
@@ -3056,13 +3186,18 @@ function applyThemeColors(choice) {
 
   if (scrimView && scrimColor) safeCall(scrimView, "setBackgroundColor:", scrimColor);
   if (ambientArtView) {
-    const ambAlpha = isLightStyle(choice) ? 0.08 : (activeMaterialKind === "UIGlassEffect" ? 0.09 : UI.ambientArtworkAlpha);
+    const ambAlpha = isLightStyle(choice) ? 0.08 : UI.ambientArtworkAlpha;
     safeCall(ambientArtView, "setAlpha:", ambAlpha);
   }
+  const useTextShadow = !isLightStyle(choice);
   if (titleLabel && titleColor) safeCall(titleLabel, "setTextColor:", titleColor);
   if (artistLabel && artistColor) safeCall(artistLabel, "setTextColor:", artistColor);
   if (elapsedLabel && timeColor) safeCall(elapsedLabel, "setTextColor:", timeColor);
   if (remainingLabel && timeColor) safeCall(remainingLabel, "setTextColor:", timeColor);
+  applyMicroTextShadow(titleLabel, useTextShadow);
+  applyMicroTextShadow(artistLabel, useTextShadow);
+  applyMicroTextShadow(elapsedLabel, useTextShadow);
+  applyMicroTextShadow(remainingLabel, useTextShadow);
   if (progressTrack && trackColor) safeCall(progressTrack, "setBackgroundColor:", trackColor);
   const activeFillColor = isScrubbing ? makeColor(choice, "fillScrub") : fillColor;
   if (progressFill && activeFillColor) safeCall(progressFill, "setBackgroundColor:", activeFillColor);
@@ -3083,6 +3218,9 @@ function applyThemeColors(choice) {
     btnHeroColor
   );
   setButtonSymbol(nextButton, "forward.fill", UI.sideIconSize, "⏭", btnSideColor);
+  applyMicroTextShadow(prevButton, useTextShadow);
+  applyMicroTextShadow(toggleButton, useTextShadow);
+  applyMicroTextShadow(nextButton, useTextShadow);
   if (prevButton) safeCall(prevButton, "setAlpha:", UI.sideButtonAlpha);
   if (toggleButton) safeCall(toggleButton, "setAlpha:", UI.playPauseAlpha);
   if (nextButton) safeCall(nextButton, "setAlpha:", UI.sideButtonAlpha);
@@ -3464,7 +3602,10 @@ function detach(reason) {
     eqContainer = null;
     eqBars = [];
     eqAnimating = false;
-    eqPhraseTick = 0;
+    stopEqualizerTimer();
+    eqStep = 0;
+    eqEnergy = 0.45;
+    eqBarHeights = [3.0, 3.0, 3.0, 3.0, 3.0, 3.0];
     eqAppliedTrackKey = "";
     elapsedLabel = null;
     remainingLabel = null;
@@ -3486,6 +3627,11 @@ function detach(reason) {
     isCardVisible = true;
     isHomeDragging = false;
     homeDragToken++;
+    predictiveShowUntilMs = 0;
+    dismissingOverlayUntilMs.today = 0;
+    dismissingOverlayUntilMs.library = 0;
+    dismissingOverlayUntilMs.spotlight = 0;
+    dismissingOverlayUntilMs.folder = 0;
     pausedSinceMs = 0;
     autoHidden = false;
     autoHideTimerToken++;
