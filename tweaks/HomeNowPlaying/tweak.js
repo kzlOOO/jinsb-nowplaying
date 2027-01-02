@@ -1,5 +1,5 @@
-// HomeNowPlaying (v1.1.5) for jinsb
-// Target: iPhone 17 Pro / iOS 27.2.1 (SpringBoard Home Screen Page 1 dock area)
+// HomeNowPlaying (v1.2.0) for jinsb
+// Target: iPhone 17 Pro / iOS 27.2.1 (SpringBoard Home Screen icon pages dock area)
 // Native iOS 27 Liquid Glass Now Playing card:
 //   - Attached directly to SBRootFolderView for guaranteed button & scrub bar hit-testing
 //   - Minimal single-source hooks (SBRootFolderView 4 scroll hooks + verified live properties only; zero hook conflicts)
@@ -12,7 +12,7 @@
 //   - Production logging (1-line startup summary + errors only by default; optional Debug Logging switch)
 // Compatible with both resident mode (resident.js) and bridge mode (Script.m).
 
-const VERSION = "1.1.5";
+const VERSION = "1.2.0";
 const TAG = 0x484E50;          // "HNP" (4738640)
 const BTN_PREV_TAG = 0x484E51;
 const BTN_TOGGLE_TAG = 0x484E52;
@@ -304,6 +304,8 @@ let isIdleHidden = false;
 let lastPageHiddenReason = "home-page1";
 let lastPageHookMs = 0;
 let isHomeDragging = false;
+let isBoundaryDragHidden = false;
+let lastBoundaryCheckMs = 0;
 let homeDragToken = 0;
 let folderCloseSeq = 0;
 let predictiveLockUntilMs = 0;
@@ -699,7 +701,8 @@ function probeVisibilityAPIsOnce() {
       "hasOpenFolder", "todayViewController"
     ]);
     check("SBRootFolderView", rfv, [
-      "scrollView", "currentPageIndex", "firstIconPageIndex", "firstIconListView",
+      "scrollView", "currentPageIndex", "firstIconPageIndex", "lastIconPageIndex",
+      "iconListViewCount", "iconListViews", "firstIconListView",
       "leadingCustomViewVisibilityProgress", "trailingCustomViewVisibilityProgress",
       "todayViewVisibilityProgress", "searchVisibilityProgress", "isTodayViewVisible"
     ]);
@@ -775,13 +778,79 @@ function computePage1X(rfv, sv) {
   }, 0);
 }
 
-// Returns { visible: boolean, reason: string } using ONLY verified native SpringBoard properties
-// (zero rfc.todayViewController.view false positives, zero competing folder/today hookFlags).
+// Computes live normal icon page bounds: [firstIdx..lastIdx] and scroll X [minIconX..maxIconX],
+// excluding leading Today View and trailing App Library.
+function getIconPageRange(rfv, sv) {
+  return safe("iconPageRange", () => {
+    const sb = sv ? safeCall(sv, "bounds") : null;
+    const pageW = (isValidRect(sb) && sb[2] > 100) ? sb[2] : ((device && device.width) || 390);
+    const firstIdx = (rfv && canCall(rfv, "firstIconPageIndex"))
+      ? toSafeNumber(safeCall(rfv, "firstIconPageIndex"), NaN)
+      : NaN;
+
+    let listCount = NaN;
+    if (rfv) {
+      if (canCall(rfv, "iconListViewCount")) {
+        listCount = toSafeNumber(safeCall(rfv, "iconListViewCount"), NaN);
+      }
+      if (!(listCount > 0) && canCall(rfv, "iconListViews")) {
+        const lists = safeCall(rfv, "iconListViews");
+        if (Array.isArray(lists) && lists.length > 0) listCount = lists.length;
+      }
+      if (!(listCount > 0) && canCall(rfv, "folder")) {
+        const folder = safeCall(rfv, "folder");
+        if (folder && canCall(folder, "lists")) {
+          const lists = safeCall(folder, "lists");
+          if (Array.isArray(lists) && lists.length > 0) listCount = lists.length;
+        }
+      }
+    }
+
+    let lastIdx = NaN;
+    if (rfv && canCall(rfv, "lastIconPageIndex")) {
+      const li = toSafeNumber(safeCall(rfv, "lastIconPageIndex"), NaN);
+      if (Number.isFinite(li) && (!Number.isFinite(firstIdx) || li >= firstIdx)) {
+        lastIdx = li;
+      }
+    }
+    if (Number.isFinite(firstIdx) && Number.isFinite(listCount) && listCount >= 1) {
+      const countBasedLast = firstIdx + Math.floor(listCount) - 1;
+      lastIdx = Number.isFinite(lastIdx) ? Math.min(lastIdx, countBasedLast) : countBasedLast;
+    }
+
+    const minIconX = Number.isFinite(page1X) ? page1X : (Number.isFinite(firstIdx) ? firstIdx * pageW : 0);
+    let maxIconX = NaN;
+    if (Number.isFinite(firstIdx) && Number.isFinite(lastIdx) && lastIdx >= firstIdx && pageW > 100) {
+      maxIconX = minIconX + (lastIdx - firstIdx) * pageW;
+    } else if (rfv && sv && canCall(rfv, "iconListViews")) {
+      const lists = safeCall(rfv, "iconListViews");
+      if (Array.isArray(lists) && lists.length > 0) {
+        const lastList = lists[lists.length - 1];
+        if (lastList && canCall(lastList, "convertRect:toView:")) {
+          const b = safeCall(lastList, "bounds");
+          if (isValidRect(b)) {
+            const r = safeCall(lastList, "convertRect:toView:", b, sv);
+            if (isValidRect(r) && Number.isFinite(r[0]) && pageW > 100) {
+              maxIconX = Math.max(minIconX, Math.round(r[0] / pageW) * pageW);
+            }
+          }
+        }
+      }
+    }
+    if (!Number.isFinite(maxIconX)) maxIconX = minIconX;
+
+    return { firstIdx, lastIdx, minIconX, maxIconX, pageW };
+  }, { firstIdx: NaN, lastIdx: NaN, minIconX: page1X || 0, maxIconX: page1X || 0, pageW: (device && device.width) || 390 });
+}
+
+// Returns { visible: boolean, reason: string } using ONLY verified native SpringBoard properties:
+//   - Visible across ALL normal icon pages (firstIconPageIndex .. lastIconPageIndex) with zero swipe flicker
+//   - Hidden on Today View (leading), App Library (trailing), open Folders, and Spotlight
 function evaluateHomePage1State() {
-  return safe("evalPage1", () => {
-    // 0. Immediate hide during active Home Screen horizontal page drag
-    if (isHomeDragging) {
-      return { visible: false, reason: "scroll:dragging" };
+  return safe("evalIconPages", () => {
+    // 0. Hide during horizontal drag ONLY when crossing into Today View or App Library (never between icon pages!)
+    if (isBoundaryDragHidden) {
+      return { visible: false, reason: "scroll:boundary" };
     }
 
     const now = Date.now();
@@ -819,9 +888,9 @@ function evaluateHomePage1State() {
       }
     }
 
-    // When predictive Page 1 landing lock is active, block intermediate-offset / mid-slide HIDDEN overwrites
+    // When predictive icon-page landing lock is active, block intermediate-offset / mid-slide HIDDEN overwrites
     if (predictiveLocked) {
-      return { visible: true, reason: "home-page1:predictive" };
+      return { visible: true, reason: "home-icon-page:predictive" };
     }
 
     // 3. Today View check (verified native properties ONLY — NO todayViewController.view false positives!)
@@ -831,6 +900,10 @@ function evaluateHomePage1State() {
     if (rfv && canCall(rfv, "todayViewVisibilityProgress")) {
       const p = toSafeNumber(safeCall(rfv, "todayViewVisibilityProgress"), 0);
       if (p > 0.05) return { visible: false, reason: "today:rfv.todayViewVisibilityProgress=" + p.toFixed(2) };
+    }
+    if (rfv && canCall(rfv, "leadingCustomViewVisibilityProgress")) {
+      const p = toSafeNumber(safeCall(rfv, "leadingCustomViewVisibilityProgress"), 0);
+      if (p > 0.05) return { visible: false, reason: "today:rfv.leadingCustomViewVisibilityProgress=" + p.toFixed(2) };
     }
 
     // 4. App Library check (verified native properties ONLY)
@@ -844,15 +917,17 @@ function evaluateHomePage1State() {
       }
     }
 
-    // 5. Home Page 1 index & settled scroll offset check
-    if (rfv && canCall(rfv, "currentPageIndex") && canCall(rfv, "firstIconPageIndex")) {
+    // 5. Normal icon page range check: allow firstIconPageIndex .. lastIconPageIndex (hide only < first or > last)
+    const range = getIconPageRange(rfv, homeScrollView);
+    if (rfv && canCall(rfv, "currentPageIndex") && Number.isFinite(range.firstIdx)) {
       const curIdx = toSafeNumber(safeCall(rfv, "currentPageIndex"), NaN);
-      const firstIdx = toSafeNumber(safeCall(rfv, "firstIconPageIndex"), NaN);
-      if (Number.isFinite(curIdx) && Number.isFinite(firstIdx) && curIdx !== firstIdx) {
-        return {
-          visible: false,
-          reason: (curIdx < firstIdx ? "today:pageIndex(" + curIdx + "<" + firstIdx + ")" : "page2+:pageIndex(" + curIdx + "!=" + firstIdx + ")")
-        };
+      if (Number.isFinite(curIdx)) {
+        if (curIdx < range.firstIdx) {
+          return { visible: false, reason: "today:pageIndex(" + curIdx + "<" + range.firstIdx + ")" };
+        }
+        if (Number.isFinite(range.lastIdx) && curIdx > range.lastIdx) {
+          return { visible: false, reason: "library:pageIndex(" + curIdx + ">" + range.lastIdx + ")" };
+        }
       }
     }
 
@@ -860,16 +935,16 @@ function evaluateHomePage1State() {
       const off = safeCall(homeScrollView, "contentOffset");
       if (Array.isArray(off) && off.length >= 2 && Number.isFinite(off[0])) {
         const ox = off[0];
-        if (ox < page1X - 18) {
-          return { visible: false, reason: "today:scrollOffset(ox=" + Math.round(ox) + ",page1X=" + Math.round(page1X) + ")" };
+        if (ox < range.minIconX - 18) {
+          return { visible: false, reason: "today:scrollOffset(ox=" + Math.round(ox) + ",minX=" + Math.round(range.minIconX) + ")" };
         }
-        if (Math.abs(ox - page1X) > 24) {
-          return { visible: false, reason: "page2+:scrollOffset(ox=" + Math.round(ox) + ",page1X=" + Math.round(page1X) + ")" };
+        if (ox > range.maxIconX + 18) {
+          return { visible: false, reason: "library:scrollOffset(ox=" + Math.round(ox) + ",maxX=" + Math.round(range.maxIconX) + ")" };
         }
       }
     }
 
-    return { visible: true, reason: "home-page1" };
+    return { visible: true, reason: "home-icon-page" };
   }, { visible: true, reason: "eval-fallback" });
 }
 
@@ -1056,26 +1131,49 @@ function scheduleFolderCloseRecheck(trigger) {
   }
 }
 
-// Single-source Home Screen scroll transition handlers (SBRootFolderView delegate ONLY; ZERO per-frame hooks)
-function predictWillLandOnPage1(sv, velocity) {
-  if (!sv) return false;
-  return safe("predictPage1", () => {
+// Single-source Home Screen scroll transition handlers (SBRootFolderView delegate ONLY)
+// Keeps card rock-solid visible across all normal icon pages (1 <-> 2 <-> 3...),
+// and smoothly slides out/in only when crossing into Today View (leading) or App Library (trailing).
+function predictWillLandOnIconPage(sv, velocity) {
+  if (!sv) return true;
+  return safe("predictIconPage", () => {
     const off = safeCall(sv, "contentOffset");
-    if (!Array.isArray(off) || off.length < 2 || !Number.isFinite(off[0])) return false;
+    if (!Array.isArray(off) || off.length < 2 || !Number.isFinite(off[0])) return true;
     const ox = off[0];
-    const sb = safeCall(sv, "bounds");
-    const pageW = (isValidRect(sb) && sb[2] > 100) ? sb[2] : ((device && device.width) || 390);
+    const range = getIconPageRange(rootFolderView, sv);
+    const pageW = range.pageW > 100 ? range.pageW : ((device && device.width) || 390);
     const vx = (Array.isArray(velocity) && velocity.length >= 1 && Number.isFinite(velocity[0])) ? velocity[0] : 0;
-    const dist = ox - page1X;
 
-    // Flicking right from Page 2 back toward Page 1
-    if (dist > 12 && dist <= pageW * 1.15 && vx < -0.12) return true;
-    // Flicking left from Today View back toward Page 1
-    if (dist < -12 && dist >= -pageW * 1.15 && vx > 0.12) return true;
-    // Slow release past halfway into Page 1
-    if (Math.abs(dist) < pageW * 0.48 && Math.abs(vx) <= 0.18) return true;
-    // Rubber-band snap back onto Page 1
-    if (Math.abs(dist) < pageW * 0.35 && ((dist >= 0 && vx <= 0.20) || (dist <= 0 && vx >= -0.20))) return true;
+    const rel = (ox - range.minIconX) / pageW;
+    const maxRel = Math.max(0, Math.round((range.maxIconX - range.minIconX) / pageW));
+    let targetRel;
+    if (vx > 0.12) targetRel = Math.ceil(rel - 0.03);
+    else if (vx < -0.12) targetRel = Math.floor(rel + 0.03);
+    else targetRel = Math.round(rel);
+
+    return targetRel >= 0 && targetRel <= maxRel;
+  }, true);
+}
+
+function isScrollOffsetInBoundary(sv) {
+  if (!sv) return false;
+  return safe("scrollBoundaryCheck", () => {
+    const off = safeCall(sv, "contentOffset");
+    const range = getIconPageRange(rootFolderView, sv);
+    if (Array.isArray(off) && off.length >= 2 && Number.isFinite(off[0])) {
+      const ox = off[0];
+      if (ox < range.minIconX - 10 || ox > range.maxIconX + 10) return true;
+    }
+    const rfv = rootFolderView;
+    if (rfv && canCall(rfv, "todayViewVisibilityProgress")) {
+      if (toSafeNumber(safeCall(rfv, "todayViewVisibilityProgress"), 0) > 0.04) return true;
+    }
+    if (rfv && canCall(rfv, "leadingCustomViewVisibilityProgress")) {
+      if (toSafeNumber(safeCall(rfv, "leadingCustomViewVisibilityProgress"), 0) > 0.04) return true;
+    }
+    if (rfv && canCall(rfv, "trailingCustomViewVisibilityProgress")) {
+      if (toSafeNumber(safeCall(rfv, "trailingCustomViewVisibilityProgress"), 0) > 0.04) return true;
+    }
     return false;
   }, false);
 }
@@ -1086,7 +1184,14 @@ function onHomeDragBegan(trigger) {
   const token = ++homeDragToken;
   predictiveLockUntilMs = 0;
   isHomeDragging = true;
-  applyCardPageVisibility(trigger, true);
+  lastBoundaryCheckMs = 0;
+  // Do NOT hide immediately on drag start: normal Page 1 <-> Page 2 <-> Page 3 swipes stay visible!
+  // Only hide if already crossing into Today View or App Library.
+  const inBoundary = isScrollOffsetInBoundary(homeScrollView);
+  if (inBoundary !== isBoundaryDragHidden) {
+    isBoundaryDragHidden = inBoundary;
+    applyCardPageVisibility(trigger, true);
+  }
 
   // Watchdog: clear dragging state if gesture was cancelled by system overlay without DidEnd callback
   after(2.0, () => {
@@ -1097,32 +1202,54 @@ function onHomeDragBegan(trigger) {
     );
     if (!stillMoving) {
       isHomeDragging = false;
+      isBoundaryDragHidden = false;
       predictiveLockUntilMs = 0;
       applyCardPageVisibility("drag-watchdog", true);
     }
   });
 }
 
+function onHomeDidScroll(sv) {
+  if (!active || !cardView || isScrubbing || !isHomeDragging) return;
+  const now = Date.now();
+  if (now < predictiveLockUntilMs) return;
+  if ((now - lastBoundaryCheckMs) < 40) return;
+  lastBoundaryCheckMs = now;
+
+  const inBoundary = isScrollOffsetInBoundary(sv);
+  if (inBoundary !== isBoundaryDragHidden) {
+    isBoundaryDragHidden = inBoundary;
+    applyCardPageVisibility(inBoundary ? "scroll-boundary-out" : "scroll-boundary-in", true);
+  }
+}
+
 function onHomeWillEndDragging(trigger, sv, velocity) {
   if (!active || !cardView || isScrubbing) return;
   const token = ++homeDragToken;
 
-  if (predictWillLandOnPage1(sv, velocity)) {
-    // Landing on Page 1 confirmed: slide back in IMMEDIATELY and lock against mid-scroll HIDDEN overwrites!
+  if (predictWillLandOnIconPage(sv, velocity)) {
+    // Landing on a normal icon page (Page 1, 2, 3...) confirmed:
+    // keep visible with zero flicker (or slide right back in if returning from Today View / App Library)!
+    const wasHidden = !isCardVisible || isBoundaryDragHidden;
     isHomeDragging = false;
-    predictiveLockUntilMs = Date.now() + 550;
-    applyCardPageVisibility(trigger + "->page1", true);
-
-    // Safety verification after deceleration finishes in case user cancelled
-    after(0.60, () => {
-      if (!active || token !== homeDragToken) return;
-      predictiveLockUntilMs = 0;
-      applyCardPageVisibility("predictive-verify", true);
-    });
+    isBoundaryDragHidden = false;
+    if (wasHidden) {
+      predictiveLockUntilMs = Date.now() + 550;
+      applyCardPageVisibility(trigger + "->iconPage", true);
+      after(0.60, () => {
+        if (!active || token !== homeDragToken) return;
+        predictiveLockUntilMs = 0;
+        applyCardPageVisibility("predictive-verify", true);
+      });
+    }
     return;
   }
 
-  // Leaving Page 1 (or scrolling between non-Page-1 pages): remain hidden and clear dragging once settled
+  // Leaving normal icon pages toward Today View or App Library: slide out immediately and settle
+  isBoundaryDragHidden = true;
+  predictiveLockUntilMs = 0;
+  applyCardPageVisibility(trigger + "->boundary", true);
+
   after(0.65, () => {
     if (!active || token !== homeDragToken || !isHomeDragging) return;
     const stillMoving = homeScrollView && (
@@ -1131,6 +1258,7 @@ function onHomeWillEndDragging(trigger, sv, velocity) {
     );
     if (!stillMoving) {
       isHomeDragging = false;
+      isBoundaryDragHidden = false;
       applyCardPageVisibility("scroll-settle", true);
     }
   });
@@ -1139,6 +1267,7 @@ function onHomeWillEndDragging(trigger, sv, velocity) {
 function onHomeScrollSettled(trigger) {
   if (!active || !cardView) return;
   isHomeDragging = false;
+  isBoundaryDragHidden = false;
   predictiveLockUntilMs = 0;
   homeDragToken++;
   reconcileStaleOverlayFlags();
@@ -1148,11 +1277,12 @@ function onHomeScrollSettled(trigger) {
 // Reconcile only dragging & Spotlight state (Today/Library/Folder use live native properties directly)
 function reconcileStaleOverlayFlags() {
   safe("reconcileFlags", () => {
-    if (isHomeDragging && homeScrollView) {
+    if ((isHomeDragging || isBoundaryDragHidden) && homeScrollView) {
       const dragging = canCall(homeScrollView, "isDragging") && !!safeCall(homeScrollView, "isDragging");
       const decel = canCall(homeScrollView, "isDecelerating") && !!safeCall(homeScrollView, "isDecelerating");
       if (!dragging && !decel) {
         isHomeDragging = false;
+        isBoundaryDragHidden = false;
       }
     }
     if (spotlightOverlayActive) {
@@ -3090,6 +3220,7 @@ function registerObserversAndHooks() {
       homeScreenActive = true;
       displayOff = !isScreenOnAndUnlocked();
       isHomeDragging = false;
+      isBoundaryDragHidden = false;
       predictiveLockUntilMs = 0;
       reconcileStaleOverlayFlags();
       applyCardPageVisibility(trigger, false);
@@ -3117,10 +3248,15 @@ function registerObserversAndHooks() {
       stopHeartbeatTimer();
     });
 
-    // 1. Single-source scroll delegate hooks on SBRootFolderView ONLY (4 hooks; ZERO per-frame hooks!)
+    // 1. Single-source scroll delegate hooks on SBRootFolderView ONLY
+    //    (throttled 40ms boundary check in scrollViewDidScroll: ONLY while actively dragging!)
     tryHook("SBRootFolderView", "scrollViewWillBeginDragging:", (self, orig, sv) => {
       orig();
       if (isTargetHomeScrollView(sv, self)) onHomeDragBegan("SBRootFolderView.scrollViewWillBeginDragging:");
+    });
+    tryHook("SBRootFolderView", "scrollViewDidScroll:", (self, orig, sv) => {
+      orig();
+      if (isHomeDragging && isTargetHomeScrollView(sv, self)) onHomeDidScroll(sv);
     });
     tryHook("SBRootFolderView", "scrollViewWillEndDragging:withVelocity:targetContentOffset:", (self, orig, sv, velocity) => {
       orig();
@@ -5392,6 +5528,8 @@ function detach(reason) {
     lastPageHiddenReason = "home-page1";
     lastPageHookMs = 0;
     isHomeDragging = false;
+    isBoundaryDragHidden = false;
+    lastBoundaryCheckMs = 0;
     homeDragToken++;
     folderCloseSeq++;
     predictiveLockUntilMs = 0;
