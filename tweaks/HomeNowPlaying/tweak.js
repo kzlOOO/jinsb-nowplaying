@@ -1,4 +1,4 @@
-// HomeNowPlaying (v1.1.0) for jinsb
+// HomeNowPlaying (v1.1.1) for jinsb
 // Target: iPhone 17 Pro / iOS 27.2.1 (SpringBoard Home Screen Page 1 dock area)
 // Native iOS 27 Liquid Glass Now Playing card:
 //   - Attached directly to SBRootFolderView for guaranteed button & scrub bar hit-testing
@@ -12,11 +12,12 @@
 //   - Production logging (1-line startup summary + errors only by default; optional Debug Logging switch)
 // Compatible with both resident mode (resident.js) and bridge mode (Script.m).
 
-const VERSION = "1.1.0";
+const VERSION = "1.1.1";
 const TAG = 0x484E50;          // "HNP" (4738640)
 const BTN_PREV_TAG = 0x484E51;
 const BTN_TOGGLE_TAG = 0x484E52;
 const BTN_NEXT_TAG = 0x484E53;
+const BTN_ARTWORK_TAG = 0x484E54;
 const EQ_ANIM_KEY = "hnp_eq_bar";
 const BTN_SPRING_KEY = "hnp_btn_spring";
 
@@ -238,6 +239,7 @@ let rimMaskLayer = null;     // continuous-curve hairline border mask
 let topHighlightView = null; // 0.5pt top-only highlight fallback inside rimOverlayView
 let artworkShadowView = null;
 let artworkView = null;
+let artworkButton = null;      // transparent front UIButton over artwork for guaranteed hit-testing
 let titleLabel = null;
 let artistLabel = null;
 let eqContainer = null;
@@ -264,11 +266,11 @@ let progressTrack = null;
 let progressFill = null;
 let scrubPressGesture = null;
 let scrubTapGesture = null;
-let artworkTapGesture = null;
 let prevLongPressGesture = null;
 let nextLongPressGesture = null;
 let jiggleBlockGesture = null;
 let jiggleBlockGestureClass = null;
+let ancestorJiggleProbed = false;
 let impactGenerator = null;
 let isScrubbing = false;
 let scrubRatio = 0;
@@ -1354,6 +1356,7 @@ function syncProgressTimerState() {
 }
 
 // ---------------- MediaRemote C bridge setup (already-loaded symbols only; no dlopen) ----------------
+// Core v1.0.2 Now Playing info / command bridge kept strictly isolated so extras can never disrupt media sync.
 function initMediaRemoteBridge() {
   safe("initMediaRemote", () => {
     if (typeof __jinsb === "undefined" || !__jinsb || !__jinsb.tools) return;
@@ -1361,29 +1364,16 @@ function initMediaRemoteBridge() {
     if (typeof tools.C !== "function" || typeof tools.F !== "function") return;
     mrTools = tools;
 
-    const hasSym = (name) => {
-      try { return !!tools.F(name); } catch (e) { return false; }
-    };
+    let hasGet = false;
+    let hasSend = false;
+    try { hasGet = !!tools.F("MRMediaRemoteGetNowPlayingInfo"); } catch (e) {}
+    try { hasSend = !!tools.F("MRMediaRemoteSendCommand"); } catch (e) {}
+    mrHasSendCmd = hasSend;
 
-    const hasGet = hasSym("MRMediaRemoteGetNowPlayingInfo");
-    mrHasSendCmd = hasSym("MRMediaRemoteSendCommand");
-    const hasGetClient = hasSym("MRMediaRemoteGetNowPlayingClient");
-    mrHasClientBundleId = hasSym("MRNowPlayingClientGetBundleIdentifier");
-    mrHasClientParentBundleId = hasSym("MRNowPlayingClientGetParentApplicationBundleIdentifier");
-    const hasGetSupported = hasSym("MRMediaRemoteGetSupportedCommands");
-    mrHasCmdInfoGetCmd = hasSym("MRMediaRemoteCommandInfoGetCommand");
-    mrHasCmdInfoGetEnabled = hasSym("MRMediaRemoteCommandInfoGetEnabled");
-    mrHasSetElapsedTime = hasSym("MRMediaRemoteSetElapsedTime");
-
-    if (typeof tools.block === "function") {
+    if (hasGet && typeof tools.block === "function") {
       try {
         mrMainQueue = tools.F("_dispatch_main_q");
-      } catch (e) {
-        mrMainQueue = 0n;
-      }
-
-      if (hasGet && mrMainQueue) {
-        try {
+        if (mrMainQueue) {
           mrCallbackBlock = tools.block(rawInfo => {
             mrInFlight = false;
             const mode = mrRequestMode;
@@ -1397,43 +1387,66 @@ function initMediaRemoteBridge() {
             return undefined;
           }, "@");
           mrHasGetInfo = !!(mrCallbackBlock && mrCallbackBlock.p);
-        } catch (e) {
-          log("WARN: MediaRemote info block init failed: " + e);
         }
+      } catch (e) {
+        log("WARN: MediaRemote block init failed: " + e);
       }
+    }
 
-      // Reusable single block for MRMediaRemoteGetNowPlayingClient (zero native block leaks)
-      if (hasGetClient && mrMainQueue) {
-        try {
-          mrClientCallbackBlock = tools.block(rawClient => {
-            mrClientInFlight = false;
-            const cb = mrClientPendingCb;
-            mrClientPendingCb = null;
-            if (!active || typeof cb !== "function") return undefined;
-            safe("mrClientCallback", () => cb(rawClient));
-            return undefined;
-          }, "@");
-          mrHasGetClient = !!(mrClientCallbackBlock && mrClientCallbackBlock.p);
-        } catch (e) {
-          log("WARN: MediaRemote client block init failed: " + e);
-        }
+    initMediaRemoteExtras(tools);
+  });
+}
+
+function initMediaRemoteExtras(tools) {
+  safe("initMediaRemoteExtras", () => {
+    if (!tools || typeof tools.F !== "function") return;
+    const hasSym = (name) => {
+      try { return !!tools.F(name); } catch (e) { return false; }
+    };
+
+    const hasGetClient = hasSym("MRMediaRemoteGetNowPlayingClient");
+    mrHasClientBundleId = hasSym("MRNowPlayingClientGetBundleIdentifier");
+    mrHasClientParentBundleId = hasSym("MRNowPlayingClientGetParentApplicationBundleIdentifier");
+    const hasGetSupported = hasSym("MRMediaRemoteGetSupportedCommands");
+    mrHasCmdInfoGetCmd = hasSym("MRMediaRemoteCommandInfoGetCommand");
+    mrHasCmdInfoGetEnabled = hasSym("MRMediaRemoteCommandInfoGetEnabled");
+    mrHasSetElapsedTime = hasSym("MRMediaRemoteSetElapsedTime");
+
+    if (typeof tools.block !== "function") return;
+    if (!mrMainQueue) {
+      try { mrMainQueue = tools.F("_dispatch_main_q"); } catch (e) { mrMainQueue = 0n; }
+    }
+    if (!mrMainQueue) return;
+
+    if (hasGetClient) {
+      try {
+        mrClientCallbackBlock = tools.block(rawClient => {
+          mrClientInFlight = false;
+          const cb = mrClientPendingCb;
+          mrClientPendingCb = null;
+          if (!active || typeof cb !== "function") return undefined;
+          safe("mrClientCallback", () => cb(rawClient));
+          return undefined;
+        }, "@");
+        mrHasGetClient = !!(mrClientCallbackBlock && mrClientCallbackBlock.p);
+      } catch (e) {
+        log("WARN: MediaRemote client block init failed: " + e);
       }
+    }
 
-      // Reusable single block for MRMediaRemoteGetSupportedCommands (zero native block leaks)
-      if (hasGetSupported && mrMainQueue) {
-        try {
-          mrSupportedCmdsBlock = tools.block(rawCmds => {
-            mrCmdsInFlight = false;
-            const cb = mrSupportedCmdsPendingCb;
-            mrSupportedCmdsPendingCb = null;
-            if (!active || typeof cb !== "function") return undefined;
-            safe("mrSupportedCmdsCallback", () => cb(rawCmds));
-            return undefined;
-          }, "@");
-          mrHasGetSupportedCmds = !!(mrSupportedCmdsBlock && mrSupportedCmdsBlock.p);
-        } catch (e) {
-          log("WARN: MediaRemote supported-commands block init failed: " + e);
-        }
+    if (hasGetSupported) {
+      try {
+        mrSupportedCmdsBlock = tools.block(rawCmds => {
+          mrCmdsInFlight = false;
+          const cb = mrSupportedCmdsPendingCb;
+          mrSupportedCmdsPendingCb = null;
+          if (!active || typeof cb !== "function") return undefined;
+          safe("mrSupportedCmdsCallback", () => cb(rawCmds));
+          return undefined;
+        }, "@");
+        mrHasGetSupportedCmds = !!(mrSupportedCmdsBlock && mrSupportedCmdsBlock.p);
+      } catch (e) {
+        log("WARN: MediaRemote supported-commands block init failed: " + e);
       }
     }
   });
@@ -2065,10 +2078,10 @@ function isHomeEditingMode() {
   }, false);
 }
 
-function animateArtworkTap() {
+function pressArtworkDown() {
   const targetView = artworkShadowView || artworkView;
   if (!targetView) return;
-  safe("artworkTapAnim", () => {
+  safe("artworkTapDown", () => {
     const s = UI.artworkTapScale;
     const UIV = safeClass("UIView");
     const canAnim = !!(UIV && canCall(UIV, "beginAnimations:context:") &&
@@ -2082,27 +2095,28 @@ function animateArtworkTap() {
     }
     safeCall(targetView, "setTransform:", [s, 0, 0, s, 0, 0]);
     if (canAnim) safeCall(UIV, "commitAnimations");
+  });
+}
 
-    after(UI.artworkTapDownDuration, () => {
-      if (!active || !targetView) return;
-      safe("artworkTapRelease", () => {
-        const UIV2 = safeClass("UIView");
-        const canAnim2 = !!(UIV2 && canCall(UIV2, "beginAnimations:context:") &&
-          canCall(UIV2, "setAnimationDuration:") && canCall(UIV2, "commitAnimations"));
-        if (canAnim2) {
-          safeCall(UIV2, "beginAnimations:context:", null, null);
-          safeCall(UIV2, "setAnimationDuration:", 0.18);
-          if (canCall(UIV2, "setAnimationBeginsFromCurrentState:")) {
-            safeCall(UIV2, "setAnimationBeginsFromCurrentState:", true);
-          }
-          if (canCall(UIV2, "setAnimationCurve:")) {
-            safeCall(UIV2, "setAnimationCurve:", 2); // EaseOut
-          }
-        }
-        safeCall(targetView, "setTransform:", [1, 0, 0, 1, 0, 0]);
-        if (canAnim2) safeCall(UIV2, "commitAnimations");
-      });
-    });
+function releaseArtworkTransform() {
+  const targetView = artworkShadowView || artworkView;
+  if (!targetView) return;
+  safe("artworkTapRelease", () => {
+    const UIV = safeClass("UIView");
+    const canAnim = !!(UIV && canCall(UIV, "beginAnimations:context:") &&
+      canCall(UIV, "setAnimationDuration:") && canCall(UIV, "commitAnimations"));
+    if (canAnim) {
+      safeCall(UIV, "beginAnimations:context:", null, null);
+      safeCall(UIV, "setAnimationDuration:", 0.18);
+      if (canCall(UIV, "setAnimationBeginsFromCurrentState:")) {
+        safeCall(UIV, "setAnimationBeginsFromCurrentState:", true);
+      }
+      if (canCall(UIV, "setAnimationCurve:")) {
+        safeCall(UIV, "setAnimationCurve:", 2); // EaseOut
+      }
+    }
+    safeCall(targetView, "setTransform:", [1, 0, 0, 1, 0, 0]);
+    if (canAnim) safeCall(UIV, "commitAnimations");
   });
 }
 
@@ -2261,10 +2275,14 @@ function requestNowPlayingClientBundleIds(cb) {
   }
 }
 
-function handleArtworkTap(gesture) {
+function handleArtworkTap(sender) {
   safe("handleArtworkTap", () => {
-    if (!active || isSeeking || isScrubbing) return;
+    if (!active || isSeeking || isScrubbing) {
+      releaseArtworkTransform();
+      return;
+    }
     if (isHomeEditingMode()) {
+      releaseArtworkTransform();
       debugLog("[APP] Artwork tap ignored: Home Screen is in editing (jiggle) mode");
       return;
     }
@@ -2273,13 +2291,17 @@ function handleArtworkTap(gesture) {
     const mc = getMediaController();
     const session = hasLiveMediaSession(mc);
     if (!session.hasActiveSession && !mediaState.hasTrack) {
+      releaseArtworkTransform();
       debugLog("[APP] Artwork tap ignored: no active Now Playing app/track");
       return;
     }
 
-    // Visual & tactile feedback immediately on tap
+    // Crisp tactile feedback: ensure shrink pulse is visible then ease smoothly back to 1.0
     triggerLightHaptic();
-    animateArtworkTap();
+    pressArtworkDown();
+    after(UI.artworkTapDownDuration, () => {
+      if (active) releaseArtworkTransform();
+    });
 
     // Priority 1: SBMediaController.sharedInstance.nowPlayingApplication.bundleIdentifier
     let sbBundleId = "";
@@ -2639,6 +2661,142 @@ function wireJiggleBlockGesture(rootCard) {
   });
 }
 
+// Safe 1-argument NSLog helper (escapes '%' -> '%%' so zero variadic stack args are ever read on ARM64)
+function safeNSLog(message) {
+  safe("nslog", () => {
+    if (!mrTools || typeof mrTools.C !== "function" || typeof mrTools.keep !== "function") return;
+    const escaped = "[HomeNowPlaying] " + String(message).replace(/%/g, "%%");
+    const kept = mrTools.keep(escaped);
+    if (kept && kept.p && kept.p !== 0n) {
+      mrTools.C("NSLog", kept.p);
+      if (kept.inv === null) { /* keep alive */ }
+    }
+  });
+}
+
+function isViewInsideCard(view) {
+  if (!view || !cardView) return false;
+  if (isSameObj(view, cardView)) return true;
+  return !!(canCall(view, "isDescendantOfView:") && safeCall(view, "isDescendantOfView:", cardView));
+}
+
+function shouldBlockAncestorLongPressTouch(gr, touch) {
+  if (!active || !cardView || !isCardVisible || !gr || !touch) return false;
+  return safe("jiggleShouldReceiveTouch", () => {
+    // NEVER block pan or swipe recognizers (preserves Home Screen page swipe, Today View, App Library, Spotlight)
+    if (isKindOf(gr, "UIPanGestureRecognizer") || isKindOf(gr, "UISwipeGestureRecognizer")) {
+      return false;
+    }
+    // Only block UILongPressGestureRecognizer (Home Screen jiggle/editing mode)
+    if (!isKindOf(gr, "UILongPressGestureRecognizer")) {
+      return false;
+    }
+    // Never block recognizers owned by cardView or its subviews (scrub bar, prev/next long-press, card jiggle blocker)
+    const grView = canCall(gr, "view") ? safeCall(gr, "view") : null;
+    if (grView && isViewInsideCard(grView)) {
+      return false;
+    }
+    // Block when touch.view is inside cardView (including any subview)
+    const touchView = canCall(touch, "view") ? safeCall(touch, "view") : null;
+    if (touchView && isViewInsideCard(touchView)) {
+      return true;
+    }
+    return false;
+  }, false);
+}
+
+// Inspects ancestor views' UILongPressGestureRecognizers, logs them (jinsb Log + NSLog),
+// and hooks gestureRecognizer:shouldReceiveTouch: on SpringBoard's editing-mode delegate classes.
+function inspectAndHookAncestorLongPressDelegates() {
+  safe("inspectJiggleGestures", () => {
+    const discoveredDelegates = new Set();
+    const entries = [];
+    const visitedViews = [];
+    const addViewIfNew = (v) => {
+      if (!v) return;
+      for (const existing of visitedViews) {
+        if (isSameObj(existing, v)) return;
+      }
+      visitedViews.push(v);
+    };
+
+    // Walk ancestor chain from parentView up to UIWindow
+    let cur = parentView || rootFolderView;
+    for (let depth = 0; cur && depth < 20; depth++) {
+      addViewIfNew(cur);
+      cur = canCall(cur, "superview") ? safeCall(cur, "superview") : null;
+    }
+    // Also inspect Home Screen scrollView & firstIconListView (SBIconListView)
+    addViewIfNew(homeScrollView);
+    if (rootFolderView && canCall(rootFolderView, "firstIconListView")) {
+      addViewIfNew(safeCall(rootFolderView, "firstIconListView"));
+    }
+
+    for (const v of visitedViews) {
+      const grs = canCall(v, "gestureRecognizers") ? safeCall(v, "gestureRecognizers") : null;
+      if (!Array.isArray(grs) || !grs.length) continue;
+      const vCls = classNameOf(v);
+      for (const gr of grs) {
+        if (!gr || !isKindOf(gr, "UILongPressGestureRecognizer")) continue;
+        const grCls = classNameOf(gr);
+        const del = canCall(gr, "delegate") ? safeCall(gr, "delegate") : null;
+        const delCls = del ? classNameOf(del) : "<nil>";
+        const minDur = canCall(gr, "minimumPressDuration") ? toSafeNumber(safeCall(gr, "minimumPressDuration"), NaN) : NaN;
+        entries.push(vCls + ":" + grCls + "(del=" + delCls + (Number.isFinite(minDur) ? (",min=" + minDur.toFixed(2) + "s") : "") + ")");
+        if (delCls && delCls.charAt(0) !== "<" && !/^Jinsb/.test(delCls) && delCls !== "UIView" && delCls !== "NSObject") {
+          discoveredDelegates.add(delCls);
+        }
+      }
+    }
+
+    // Add well-known SpringBoard folder/icon-list delegate classes
+    for (const knownCls of [
+      "SBRootFolderView",
+      "SBFolderView",
+      "SBIconListView",
+      "SBRootFolderController",
+      "SBHIconManager",
+      "SBIconController"
+    ]) {
+      discoveredDelegates.add(knownCls);
+    }
+
+    const hookedDelegates = [];
+    if (typeof hook === "function") {
+      const sel = "gestureRecognizer:shouldReceiveTouch:";
+      for (const clsName of discoveredDelegates) {
+        const key = clsName + "." + sel;
+        if (installedHookKeys.has(key)) continue;
+        safe("hookJiggle:" + key, () => {
+          const K = safeClass(clsName);
+          if (!K) return;
+          if (canCall(K, "instancesRespondToSelector:") && !safeCall(K, "instancesRespondToSelector:", sel)) {
+            return;
+          }
+          if (hook(clsName, sel, (self, orig, gr, touch) => {
+            if (shouldBlockAncestorLongPressTouch(gr, touch)) {
+              return false;
+            }
+            return orig();
+          })) {
+            installedHookKeys.add(key);
+            hookedDelegates.push(clsName);
+          }
+        });
+      }
+    }
+
+    if (!ancestorJiggleProbed) {
+      ancestorJiggleProbed = true;
+      const summary = "[JIGGLE-PROBE] Ancestor UILongPress(" + entries.length + "): " +
+        (entries.length ? entries.join(" | ") : "none") +
+        " || hooked shouldReceiveTouch: [" + (hookedDelegates.length ? hookedDelegates.join(", ") : "none") + "]";
+      log(summary);
+      safeNSLog(summary);
+    }
+  });
+}
+
 // ---------------- Action target & notifications ----------------
 function ensureActionTarget() {
   if (actionTarget) return actionTarget;
@@ -2650,9 +2808,11 @@ function ensureActionTarget() {
         "hnp_next:": ["v24@0:8@16", () => sendPlaybackCommand("next")],
         "hnp_btnDown:": ["v24@0:8@16", (self, orig, sender) => pressButtonDown(sender)],
         "hnp_btnCancel:": ["v24@0:8@16", (self, orig, sender) => springButtonRelease(sender)],
+        "hnp_artDown:": ["v24@0:8@16", () => pressArtworkDown()],
+        "hnp_artCancel:": ["v24@0:8@16", () => releaseArtworkTransform()],
         "hnp_prevLongPress:": ["v24@0:8@16", (self, orig, gesture) => handleButtonLongPress(-1, gesture)],
         "hnp_nextLongPress:": ["v24@0:8@16", (self, orig, gesture) => handleButtonLongPress(1, gesture)],
-        "hnp_artworkTap:": ["v24@0:8@16", (self, orig, gesture) => handleArtworkTap(gesture)],
+        "hnp_artworkTap:": ["v24@0:8@16", (self, orig, sender) => handleArtworkTap(sender)],
         "hnp_jiggleBlock:": ["v24@0:8@16", () => {}],
         "hnp_scrub:": ["v24@0:8@16", (self, orig, gesture) => handleScrubGesture(gesture)],
         "hnp_scrubTap:": ["v24@0:8@16", (self, orig, gesture) => handleScrubTap(gesture)],
@@ -2699,6 +2859,7 @@ function wireButton(btn, actionName, tag) {
             if (t === BTN_PREV_TAG) { sendPlaybackCommand("prev"); return; }
             if (t === BTN_TOGGLE_TAG) { sendPlaybackCommand("toggle"); return; }
             if (t === BTN_NEXT_TAG) { sendPlaybackCommand("next"); return; }
+            if (t === BTN_ARTWORK_TAG) { handleArtworkTap(self); return; }
           }
           orig();
         });
@@ -4375,6 +4536,9 @@ function layoutCardSubviews(w, h) {
     const al = safeCall(artworkView, "layer");
     if (al) safeCall(al, "setCornerRadius:", artCorner);
   }
+  if (artworkButton) {
+    safeCall(artworkButton, "setFrame:", [padX, topY, artSize, artSize]);
+  }
 
   const eqW = equalizerWidth();
   const textX = padX + artSize + UI.artworkGap;
@@ -4608,17 +4772,19 @@ function buildCard(frame) {
       safeCall(UIFont, "systemFontOfSize:", size);
   };
 
-  // 2. Artwork with soft drop shadow host + concentric continuous-curve clipped image view (tappable to open Now Playing app)
+  // 2. Artwork with soft drop shadow host + concentric continuous-curve clipped image view
+  //    plus a transparent front UIButton overlay for guaranteed tap hit-testing (identical to transport buttons)
   const artShadow = safeAllocInit("UIView", "initWithFrame:", [UI.padX, UI.padTop, UI.artworkSize, UI.artworkSize]);
   const art = safeAllocInit("UIImageView", "initWithFrame:", [0, 0, UI.artworkSize, UI.artworkSize]);
+  let artBtn = null;
   if (artShadow && art) {
     safeCall(artShadow, "setClipsToBounds:", false);
-    safeCall(artShadow, "setUserInteractionEnabled:", true);
+    safeCall(artShadow, "setUserInteractionEnabled:", false);
     if (clearColor) safeCall(artShadow, "setBackgroundColor:", clearColor);
 
     safeCall(art, "setClipsToBounds:", true);
     safeCall(art, "setContentMode:", 4); // Center for placeholder symbol
-    safeCall(art, "setUserInteractionEnabled:", true);
+    safeCall(art, "setUserInteractionEnabled:", false);
     const al = safeCall(art, "layer");
     if (al) {
       safeCall(al, "setMasksToBounds:", true);
@@ -4628,17 +4794,29 @@ function buildCard(frame) {
     const placeholderImg = makeSymbolImage("music.note", UI.placeholderSymbolSize, 5);
     if (placeholderImg) safeCall(art, "setImage:", placeholderImg);
 
-    const tapTarget = ensureActionTarget();
-    if (tapTarget) {
-      const artTap = safeAllocInit("UITapGestureRecognizer", "initWithTarget:action:", tapTarget, "hnp_artworkTap:");
-      if (artTap) {
-        safeCall(art, "addGestureRecognizer:", artTap);
-        artworkTapGesture = artTap;
-      }
-    }
-
     safeCall(artShadow, "addSubview:", art);
     safeCall(body, "addSubview:", artShadow);
+
+    const UIBtnCls = safeClass("UIButton");
+    if (UIBtnCls) {
+      artBtn = safeCall(UIBtnCls, "buttonWithType:", 0) ||
+        safeAllocInit("UIButton", "initWithFrame:", [UI.padX, UI.padTop, UI.artworkSize, UI.artworkSize]);
+      if (artBtn) {
+        safeCall(artBtn, "setFrame:", [UI.padX, UI.padTop, UI.artworkSize, UI.artworkSize]);
+        safeCall(artBtn, "setTag:", BTN_ARTWORK_TAG);
+        safeCall(artBtn, "setUserInteractionEnabled:", true);
+        if (clearColor) safeCall(artBtn, "setBackgroundColor:", clearColor);
+        const tapTarget = ensureActionTarget();
+        if (tapTarget) {
+          safeCall(artBtn, "addTarget:action:forControlEvents:", tapTarget, "hnp_artDown:", 1);      // TouchDown
+          safeCall(artBtn, "addTarget:action:forControlEvents:", tapTarget, "hnp_artworkTap:", 64);  // TouchUpInside
+          safeCall(artBtn, "addTarget:action:forControlEvents:", tapTarget, "hnp_artCancel:", 384);  // TouchUpOutside | TouchCancel
+        } else {
+          safeCall(artBtn, "addTarget:action:forControlEvents:", artBtn, "isHidden", 64);
+        }
+        safeCall(body, "addSubview:", artBtn);
+      }
+    }
   }
 
   // 3. Title (SF Pro Semibold, alpha 0.95) & Artist (SF Pro Regular, alpha 0.60)
@@ -4771,6 +4949,7 @@ function buildCard(frame) {
   topHighlightView = null;
   artworkShadowView = artShadow;
   artworkView = art;
+  artworkButton = artBtn;
   titleLabel = tLbl;
   artistLabel = aLbl;
   eqContainer = eqHost;
@@ -4924,9 +5103,6 @@ function detach(reason) {
     if (cardView && jiggleBlockGesture && canCall(cardView, "removeGestureRecognizer:")) {
       safeCall(cardView, "removeGestureRecognizer:", jiggleBlockGesture);
     }
-    if (artworkView && artworkTapGesture && canCall(artworkView, "removeGestureRecognizer:")) {
-      safeCall(artworkView, "removeGestureRecognizer:", artworkTapGesture);
-    }
     if (prevButton && prevLongPressGesture && canCall(prevButton, "removeGestureRecognizer:")) {
       safeCall(prevButton, "removeGestureRecognizer:", prevLongPressGesture);
     }
@@ -4941,7 +5117,7 @@ function detach(reason) {
         safeCall(progressHitView, "removeGestureRecognizer:", scrubTapGesture);
       }
     }
-    for (const btn of [prevButton, toggleButton, nextButton]) {
+    for (const btn of [artworkButton, prevButton, toggleButton, nextButton]) {
       if (!btn) continue;
       clearLayerAnimations(btn);
       if (canCall(btn, "removeTarget:action:forControlEvents:")) {
@@ -4979,6 +5155,7 @@ function detach(reason) {
     topHighlightView = null;
     artworkShadowView = null;
     artworkView = null;
+    artworkButton = null;
     titleLabel = null;
     artistLabel = null;
     eqContainer = null;
@@ -4997,10 +5174,10 @@ function detach(reason) {
     progressFill = null;
     scrubPressGesture = null;
     scrubTapGesture = null;
-    artworkTapGesture = null;
     prevLongPressGesture = null;
     nextLongPressGesture = null;
     jiggleBlockGesture = null;
+    ancestorJiggleProbed = false;
     impactGenerator = null;
     isScrubbing = false;
     scrubRatio = 0;
@@ -5120,6 +5297,7 @@ function attach(reason) {
       probeNativeWaveformReadOnlyOnce();
       probeVisibilityAPIsOnce();
       registerObserversAndHooks();
+      inspectAndHookAncestorLongPressDelegates();
       reconcileStaleOverlayFlags();
       applyCardPageVisibility("attach", false);
       startHeartbeatTimer();
