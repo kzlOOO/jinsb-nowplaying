@@ -1,4 +1,4 @@
-// HomeNowPlaying (v1.1.4) for jinsb
+// HomeNowPlaying (v1.1.5) for jinsb
 // Target: iPhone 17 Pro / iOS 27.2.1 (SpringBoard Home Screen Page 1 dock area)
 // Native iOS 27 Liquid Glass Now Playing card:
 //   - Attached directly to SBRootFolderView for guaranteed button & scrub bar hit-testing
@@ -12,7 +12,7 @@
 //   - Production logging (1-line startup summary + errors only by default; optional Debug Logging switch)
 // Compatible with both resident mode (resident.js) and bridge mode (Script.m).
 
-const VERSION = "1.1.4";
+const VERSION = "1.1.5";
 const TAG = 0x484E50;          // "HNP" (4738640)
 const BTN_PREV_TAG = 0x484E51;
 const BTN_TOGGLE_TAG = 0x484E52;
@@ -166,9 +166,8 @@ const UI = {
   buttonHitHeight: 46,
   buttonSpacing: 62,           // tighter centered spacing (Apple Lock Screen / Music proportion)
   playPauseIconSize: 32,       // clear hero centerpiece
-  playPauseAlpha: 0.92,
   sideIconSize: 21,            // refined subordinate prev/next size (~0.65x of hero)
-  sideButtonAlpha: 0.78,
+  buttonAlpha: 0.92,           // unified brightness & opacity across prev / play-pause / next
   buttonSymbolWeight: 6,       // UIImageSymbolWeightSemibold
   buttonPressScale: 0.85,      // tactile press scale (0.85 -> 1.0 spring)
   buttonPressDownDuration: 0.08,
@@ -1689,9 +1688,7 @@ function scheduleMediaRefresh(delaySec, reason, passiveNotification) {
 
 // ---------------- Tactile spring press & playback commands ----------------
 function baseAlphaForButton(btn) {
-  if (!btn) return 1.0;
-  const tag = safeCall(btn, "tag");
-  return tag === BTN_TOGGLE_TAG ? UI.playPauseAlpha : UI.sideButtonAlpha;
+  return btn ? UI.buttonAlpha : 1.0;
 }
 
 function pressButtonDown(btn) {
@@ -1716,6 +1713,8 @@ function springButtonRelease(btn) {
   safe("btnSpring", () => {
     safeCall(btn, "setTransform:", [1, 0, 0, 1, 0, 0]);
     safeCall(btn, "setAlpha:", baseAlphaForButton(btn));
+    const btnColor = makeColor(currentBlurChoice, "btn");
+    if (btnColor) safeCall(btn, "setTintColor:", btnColor);
 
     const layer = safeCall(btn, "layer");
     if (!layer || !canCall(layer, "addAnimation:forKey:")) return;
@@ -3401,13 +3400,10 @@ function makeColor(choice, role) {
   if (role === "waveform") {
     return safeCall(UIColor, "colorWithWhite:alpha:", light ? 0.12 : 1.0, 0.86);
   }
-  if (role === "btnHero") {
+  if (role === "btn") {
     if (choice === "System Material") return safeCall(UIColor, "labelColor") || safeCall(UIColor, "whiteColor");
-    return safeCall(UIColor, "colorWithWhite:alpha:", light ? 0.06 : 1.0, UI.playPauseAlpha);
-  }
-  if (role === "btnSide") {
-    if (choice === "System Material") return safeCall(UIColor, "labelColor") || safeCall(UIColor, "whiteColor");
-    return safeCall(UIColor, "colorWithWhite:alpha:", light ? 0.06 : 1.0, UI.sideButtonAlpha);
+    // Pure full-luminance tint; unified opacity (UI.buttonAlpha) is applied once on view.alpha (zero double-alpha!)
+    return safeCall(UIColor, "colorWithWhite:alpha:", light ? 0.06 : 1.0, 1.0);
   }
   if (role === "scrim") {
     // Keep UIGlassEffect, MTMaterialView & UltraThin blur crystal clear (zero muddy dark slab!)
@@ -3560,8 +3556,13 @@ function makeSymbolImage(symbolName, pointSize, weight) {
   const Config = safeClass("UIImageSymbolConfiguration");
   let img = null;
   if (Config) {
-    const cfg = safeCall(Config, "configurationWithPointSize:weight:", pointSize, weight) ||
+    let cfg = safeCall(Config, "configurationWithPointSize:weight:", pointSize, weight) ||
       safeCall(Config, "configurationWithPointSize:", pointSize);
+    // Explicitly prefer Monochrome rendering so all SF Symbols tint identically
+    if (cfg && canCall(Config, "configurationPreferringMonochrome") && canCall(cfg, "configurationByApplyingConfiguration:")) {
+      const mono = safeCall(Config, "configurationPreferringMonochrome");
+      if (mono) cfg = safeCall(cfg, "configurationByApplyingConfiguration:", mono) || cfg;
+    }
     if (cfg && canCall(UIImage, "systemImageNamed:withConfiguration:")) {
       img = safeCall(UIImage, "systemImageNamed:withConfiguration:", symbolName, cfg);
     }
@@ -3570,7 +3571,7 @@ function makeSymbolImage(symbolName, pointSize, weight) {
     img = safeCall(UIImage, "systemImageNamed:", symbolName);
   }
   if (img && canCall(img, "imageWithRenderingMode:")) {
-    img = safeCall(img, "imageWithRenderingMode:", 2) || img; // AlwaysTemplate
+    img = safeCall(img, "imageWithRenderingMode:", 2) || img; // UIImageRenderingModeAlwaysTemplate
   }
   return img;
 }
@@ -3587,6 +3588,18 @@ function setButtonSymbol(btn, symbolName, pointSize, fallbackTitle, tintColor) {
     safeCall(btn, "setTitle:forState:", fallbackTitle, 0);
     if (tintColor) safeCall(btn, "setTitleColor:forState:", tintColor, 0);
   }
+}
+
+// Unified appearance helper for all 3 transport buttons (prev / play-pause / next)
+function applyTransportButtonAppearance(btn, symbolName, pointSize, fallbackTitle, choice) {
+  if (!btn) return;
+  const btnColor = makeColor(choice, "btn");
+  const UIColor = safeClass("UIColor");
+  const clearColor = UIColor ? safeCall(UIColor, "clearColor") : null;
+  if (clearColor) safeCall(btn, "setBackgroundColor:", clearColor);
+  setButtonSymbol(btn, symbolName, pointSize, fallbackTitle, btnColor);
+  applyMicroTextShadow(btn, !isLightStyle(choice));
+  safeCall(btn, "setAlpha:", UI.buttonAlpha);
 }
 
 function applySoftShadow(view, width, height, radius, opacity, blurRadius, offsetY) {
@@ -4779,8 +4792,6 @@ function applyThemeColors(choice) {
   const artBg = makeColor(choice, "artPlaceholderBg");
   const artIconTint = makeColor(choice, "artPlaceholderIcon");
   const scrimColor = makeColor(choice, "scrim");
-  const btnHeroColor = makeColor(choice, "btnHero");
-  const btnSideColor = makeColor(choice, "btnSide");
 
   if (scrimView && scrimColor) safeCall(scrimView, "setBackgroundColor:", scrimColor);
   if (ambientArtView) {
@@ -4803,21 +4814,15 @@ function applyThemeColors(choice) {
   if (artworkView && artIconTint) safeCall(artworkView, "setTintColor:", artIconTint);
   applyWaveformBarColor(choice);
 
-  setButtonSymbol(prevButton, "backward.fill", UI.sideIconSize, "⏮", btnSideColor);
-  setButtonSymbol(
+  applyTransportButtonAppearance(prevButton, "backward.fill", UI.sideIconSize, "⏮", choice);
+  applyTransportButtonAppearance(
     toggleButton,
     mediaState.isPlaying ? "pause.fill" : "play.fill",
     UI.playPauseIconSize,
     mediaState.isPlaying ? "⏸" : "▶",
-    btnHeroColor
+    choice
   );
-  setButtonSymbol(nextButton, "forward.fill", UI.sideIconSize, "⏭", btnSideColor);
-  applyMicroTextShadow(prevButton, useTextShadow);
-  applyMicroTextShadow(toggleButton, useTextShadow);
-  applyMicroTextShadow(nextButton, useTextShadow);
-  if (prevButton) safeCall(prevButton, "setAlpha:", UI.sideButtonAlpha);
-  if (toggleButton) safeCall(toggleButton, "setAlpha:", UI.playPauseAlpha);
-  if (nextButton) safeCall(nextButton, "setAlpha:", UI.sideButtonAlpha);
+  applyTransportButtonAppearance(nextButton, "forward.fill", UI.sideIconSize, "⏭", choice);
 }
 
 function removeLeftoverCards(parent) {
@@ -5092,6 +5097,10 @@ function buildCard(frame) {
       safeAllocInit("UIButton", "initWithFrame:", [0, 0, UI.buttonHitWidth, UI.buttonHitHeight]);
     if (!btn) return null;
     safeCall(btn, "setUserInteractionEnabled:", true);
+    if (clearColor) safeCall(btn, "setBackgroundColor:", clearColor);
+    if (canCall(btn, "setAdjustsImageWhenHighlighted:")) {
+      safeCall(btn, "setAdjustsImageWhenHighlighted:", false);
+    }
     wireButton(btn, action, tag);
     safeCall(body, "addSubview:", btn);
     return btn;
@@ -5187,13 +5196,12 @@ function renderMediaState(artData) {
 
     if (lastRenderedPlaying !== mediaState.isPlaying) {
       lastRenderedPlaying = mediaState.isPlaying;
-      const btnHeroColor = makeColor(currentBlurChoice, "btnHero");
-      setButtonSymbol(
+      applyTransportButtonAppearance(
         toggleButton,
         mediaState.isPlaying ? "pause.fill" : "play.fill",
         UI.playPauseIconSize,
         mediaState.isPlaying ? "⏸" : "▶",
-        btnHeroColor
+        currentBlurChoice
       );
     }
 
