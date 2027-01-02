@@ -42,9 +42,16 @@ def die(msg: str) -> None:
     sys.exit(f"build_source: {msg}")
 
 
+MULTI_OPS = (
+    ">>>=", "===", "!==", ">>>", "...", "<<=", ">>=", "**=",
+    "==", "!=", "<=", ">=", "=>", "&&", "||", "??", "++", "--",
+    "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", "**", "?."
+)
+
+
 def compact_js(src: str) -> str:
-    """Safely strip JS comments and redundant indentation while preserving strings, regexes, and newlines."""
-    out: list[str] = []
+    """Safely strip JS comments and redundant horizontal whitespace while preserving strings, regexes, and newlines."""
+    tokens: list[tuple[str, str]] = []
     n = len(src)
     i = 0
     prev_sig = ""       # last non-whitespace char outside comments
@@ -64,58 +71,69 @@ def compact_js(src: str) -> str:
         # Block comment
         if ch == "/" and nxt == "*":
             i += 2
+            has_nl = False
             while i + 1 < n and not (src[i] == "*" and src[i + 1] == "/"):
+                if src[i] == "\n":
+                    has_nl = True
                 i += 1
             i += 2
-            out.append(" ")
+            if has_nl:
+                tokens.append(("NL", "\n"))
+            continue
+
+        # Newlines (kept for ASI safety)
+        if ch == "\n":
+            tokens.append(("NL", "\n"))
+            i += 1
+            continue
+
+        # Horizontal whitespace
+        if ch.isspace():
+            i += 1
             continue
 
         # String literals
         if ch in ("'", '"'):
             quote = ch
-            out.append(ch)
+            start = i
             i += 1
             while i < n:
                 c = src[i]
-                out.append(c)
                 i += 1
                 if c == "\\" and i < n:
-                    out.append(src[i])
                     i += 1
                 elif c == quote:
                     break
+            tokens.append(("STR", src[start:i]))
             prev_sig = quote
             prev_word = ""
             continue
 
         # Template literals (basic support)
         if ch == "`":
-            out.append(ch)
+            start = i
             i += 1
             while i < n:
                 c = src[i]
-                out.append(c)
                 i += 1
                 if c == "\\" and i < n:
-                    out.append(src[i])
                     i += 1
                 elif c == "`":
                     break
+            tokens.append(("TPL", src[start:i]))
             prev_sig = "`"
             prev_word = ""
             continue
 
         # Regex literal vs division operator
         if ch == "/" and (prev_sig == "" or prev_sig in REGEX_PREV_CHARS or prev_word in REGEX_PREV_KEYWORDS):
-            out.append(ch)
+            start = i
             i += 1
             in_class = False
             while i < n:
                 c = src[i]
-                out.append(c)
                 i += 1
                 if c == "\\" and i < n:
-                    out.append(src[i])
                     i += 1
                 elif c == "[":
                     in_class = True
@@ -126,8 +144,8 @@ def compact_js(src: str) -> str:
                 elif c == "\n":
                     break
             while i < n and src[i].isalpha():
-                out.append(src[i])
                 i += 1
+            tokens.append(("REG", src[start:i]))
             prev_sig = "/"
             prev_word = ""
             continue
@@ -138,25 +156,93 @@ def compact_js(src: str) -> str:
             while i < n and (src[i].isalnum() or src[i] in ("_", "$")):
                 i += 1
             word = src[start:i]
-            out.append(word)
+            tokens.append(("WORD", word))
             prev_sig = word[-1]
             prev_word = word
             continue
 
-        out.append(ch)
-        if not ch.isspace():
-            prev_sig = ch
+        # Numbers (hex, decimal, float, exponent, BigInt)
+        if ch.isdigit() or (ch == "." and nxt.isdigit()):
+            start = i
+            if ch == "0" and nxt in ("x", "X", "b", "B", "o", "O"):
+                i += 2
+                while i < n and (src[i].isalnum() or src[i] == "_"):
+                    i += 1
+            else:
+                while i < n and (src[i].isdigit() or src[i] == "_"):
+                    i += 1
+                if i < n and src[i] == ".":
+                    i += 1
+                    while i < n and (src[i].isdigit() or src[i] == "_"):
+                        i += 1
+                if i < n and src[i] in ("e", "E"):
+                    i += 1
+                    if i < n and src[i] in ("+", "-"):
+                        i += 1
+                    while i < n and (src[i].isdigit() or src[i] == "_"):
+                        i += 1
+                if i < n and src[i] == "n":
+                    i += 1
+            num = src[start:i]
+            tokens.append(("NUM", num))
+            prev_sig = num[-1]
             prev_word = ""
-        elif ch == "\n":
-            prev_sig = prev_sig if prev_sig else ""
+            continue
+
+        # Multi-character operators
+        matched_op = None
+        for op in MULTI_OPS:
+            if src.startswith(op, i):
+                matched_op = op
+                break
+        if matched_op:
+            tokens.append(("OP", matched_op))
+            i += len(matched_op)
+            prev_sig = matched_op[-1]
+            prev_word = ""
+            continue
+
+        # Single-character punctuation / operator
+        tokens.append(("OP", ch))
+        prev_sig = ch
+        prev_word = ""
         i += 1
 
-    cleaned_lines = []
-    for line in "".join(out).splitlines():
-        s = line.strip()
-        if s:
-            cleaned_lines.append(s)
-    return "\n".join(cleaned_lines) + "\n"
+    # Reassemble with minimal safe spacing and single newlines
+    out: list[str] = []
+    prev_tok: tuple[str, str] | None = None
+    for kind, val in tokens:
+        if kind == "NL":
+            if out and out[-1] != "\n":
+                out.append("\n")
+            prev_tok = None
+            continue
+        if prev_tok is not None:
+            pk, pv = prev_tok
+            need_space = False
+            if pk in ("WORD", "NUM") and kind in ("WORD", "NUM"):
+                need_space = True
+            elif pk == "WORD" and kind == "REG":
+                need_space = True
+            elif pk == "NUM" and val == ".":
+                need_space = True
+            elif pv[-1] == "+" and val[0] == "+":
+                need_space = True
+            elif pv[-1] == "-" and val[0] == "-":
+                need_space = True
+            elif pv[-1] == "/" and val[0] in ("/", "*"):
+                need_space = True
+            elif pv[-1] == "<" and val == "!":
+                need_space = True
+            elif pk == "OP" and kind == "OP" and (pv + val) in MULTI_OPS:
+                need_space = True
+            if need_space:
+                out.append(" ")
+        out.append(val)
+        prev_tok = (kind, val)
+
+    result = "".join(out).strip()
+    return result + "\n"
 
 
 def verify_jsc_syntax(label: str, js_code: str) -> None:

@@ -1,4 +1,4 @@
-// HomeNowPlaying (v1.2.1) for jinsb
+// HomeNowPlaying (v1.3.0) for jinsb
 // Target: iPhone 17 Pro / iOS 27.2.1 (SpringBoard Home Screen icon pages dock area)
 // Native iOS 27 Liquid Glass Now Playing card:
 //   - Attached directly to SBRootFolderView for guaranteed button & scrub bar hit-testing across all icon pages
@@ -12,7 +12,7 @@
 //   - Production logging (1-line startup summary + errors only by default; optional Debug Logging switch)
 // Compatible with both resident mode (resident.js) and bridge mode (Script.m).
 
-const VERSION = "1.2.1";
+const VERSION = "1.3.0";
 const TAG = 0x484E50;          // "HNP" (4738640)
 const BTN_PREV_TAG = 0x484E51;
 const BTN_TOGGLE_TAG = 0x484E52;
@@ -20,6 +20,7 @@ const BTN_NEXT_TAG = 0x484E53;
 const BTN_ARTWORK_TAG = 0x484E54;
 const EQ_ANIM_KEY = "hnp_eq_bar";
 const BTN_SPRING_KEY = "hnp_btn_spring";
+const MARQUEE_ANIM_KEY = "hnp_marquee";
 
 // ---------------- Tunable UI layout & Liquid Glass style constants ----------------
 const UI = {
@@ -80,6 +81,10 @@ const UI = {
   artistAlpha: 0.58,
   artistHeight: 19,
   titleArtistGap: 2.5,         // tight Apple typography spacing (2..3pt)
+  marqueeGap: 36,              // pt gap between looping marquee copies
+  marqueePauseDuration: 2.5,   // sec leading pause before scrolling
+  marqueeSpeed: 32,            // pt/sec smooth marquee scroll speed (30..35)
+  marqueeFadeWidth: 14,        // pt edge fade mask width when overflowing
 
   // Expressive 6-bar Equalizer (24pt host, 21pt max bars, 2.5pt rounded capsules, ~3.4pt resting dots)
   // Priority 1: Read-only live mirroring from an existing visible MRUWaveformView (Dynamic Island; ZERO alloc/init)
@@ -212,6 +217,7 @@ const MR_DURATION = "kMRMediaRemoteNowPlayingInfoDuration";
 const MR_ELAPSED = "kMRMediaRemoteNowPlayingInfoElapsedTime";
 const MR_TIMESTAMP = "kMRMediaRemoteNowPlayingInfoTimestamp";
 const MR_RATE = "kMRMediaRemoteNowPlayingInfoPlaybackRate";
+const MR_CMD_PLAY = 0;               // kMRPlay
 const MR_CMD_TOGGLE = 2;             // kMRTogglePlayPause
 const MR_CMD_NEXT = 4;               // kMRNextTrack
 const MR_CMD_PREV = 5;               // kMRPreviousTrack
@@ -221,6 +227,32 @@ const MR_CMD_BEGIN_REW = 10;         // kMRBeginRewind
 const MR_CMD_END_REW = 11;           // kMREndRewind
 const MR_CMD_CHANGE_POSITION = 24;   // kMRChangePlaybackPositionCommand
 const MR_OPT_PLAYBACK_POSITION = "kMRMediaRemoteOptionPlaybackPosition";
+
+// Standby cache & Apple Music mis-launch prevention sets
+const STANDBY_DEFAULTS_PREFIX = "hnp_standby_";
+const STANDBY_MAX_ART_BYTES = 512 * 1024;
+const NATIVE_MEDIA_BUNDLES = new Set([
+  "com.apple.Music",
+  "com.apple.podcasts",
+  "com.apple.iBooks",
+  "com.apple.music.classical"
+]);
+const MUSIC_AUDIO_BUNDLES = new Set([
+  "com.apple.Music",
+  "com.apple.podcasts",
+  "com.apple.iBooks",
+  "com.apple.music.classical",
+  "com.spotify.client",
+  "com.google.ios.youtubemusic",
+  "com.amazon.mp3.AmazonCloudPlayer",
+  "com.soundcloud.TouchApp",
+  "com.aspiro.TIDAL",
+  "com.deezer.Deezer",
+  "jp.linecorp.linemusic",
+  "jp.awa.awa",
+  "com.audible.iphone",
+  "au.com.shiftyjelly.podcasts"
+]);
 
 let active = true;
 let rootFolderView = null;   // SBRootFolderView (Home Screen root container)
@@ -240,8 +272,8 @@ let topHighlightView = null; // 0.5pt top-only highlight fallback inside rimOver
 let artworkShadowView = null;
 let artworkView = null;
 let artworkButton = null;      // transparent front UIButton over artwork for guaranteed hit-testing
-let titleLabel = null;
-let artistLabel = null;
+let titleMarquee = null;       // HNPMarqueeLabel state for song title
+let artistMarquee = null;      // HNPMarqueeLabel state for artist name
 let eqContainer = null;
 let eqBars = [];
 let isWaveformAnimating = false;
@@ -351,6 +383,8 @@ let mrCmdsInFlight = false;
 let mrClientLastMs = 0;
 let mrCmdsLastMs = 0;
 let appLaunchSeq = 0;
+let resumeSeq = 0;
+let lastClientCaptureTrackKey = "";
 let mrInFlight = false;
 let mrLastRequestMs = 0;
 let mrRequestMode = "fallback"; // "fallback" | "supplement"
@@ -365,6 +399,7 @@ let lastTrackEndSyncKey = "";
 const mediaState = {
   api: "none",
   hasTrack: false,
+  isStandby: false,
   isPlaying: false,
   title: "",
   artist: "",
@@ -376,6 +411,26 @@ const mediaState = {
   artworkBytes: 0,
   artworkKey: ""
 };
+
+// Persistent standby cache (keeps last track/artwork/bundleId when player app terminates)
+const standbyCache = {
+  loaded: false,
+  title: "",
+  artist: "",
+  bundleId: "",
+  parentBundleId: "",
+  artData: null,
+  artBytes: 0,
+  artKey: "",
+  appliedImg: null,
+  ambientImg: null,
+  accentColor: null
+};
+let lastPersistedTitle = null;
+let lastPersistedArtist = null;
+let lastPersistedBundleId = null;
+let lastPersistedParentId = null;
+let lastPersistedArtKey = null;
 let lastLoggedSignature = "";
 let lastRenderedTitle = null;
 let lastRenderedArtist = null;
@@ -1363,12 +1418,14 @@ function runHeartbeatTick() {
     stopHeartbeatTimer();
     stopProgressTimer();
     syncEqualizerState(false);
+    syncMarqueeState(false);
     return;
   }
   if (!screenLive) {
     // Bridge mode (no onPost): skip work while display is off; Script.m jinsb_resting suspends the timer
     stopProgressTimer();
     syncEqualizerState(false);
+    syncMarqueeState(false);
     return;
   }
 
@@ -1399,6 +1456,7 @@ function runHeartbeatTick() {
   if (!visible) {
     stopProgressTimer();
     syncEqualizerState(false);
+    syncMarqueeState(false);
     return;
   }
 
@@ -1456,6 +1514,8 @@ function syncProgressTimerState() {
 
   // Only run musical equalizer when playing + visible + not scrubbing + not seeking (0% CPU otherwise)
   syncEqualizerState(active && mediaState.hasTrack && mediaState.isPlaying && visible && !isScrubbing && !isSeeking);
+  // Only run marquee scrolling while card is actually visible on Home Screen (0% CPU when hidden/locked/in-app)
+  syncMarqueeState(visible);
 }
 
 // ---------------- MediaRemote C bridge setup (already-loaded symbols only; no dlopen) ----------------
@@ -1589,6 +1649,166 @@ function requestMediaRemoteInfo(mode) {
   }, false);
 }
 
+// ---------------- Persistent Standby Cache (survives player termination & respring) ----------------
+function getLiveNowPlayingBundleId(mc) {
+  if (!mc || !canCall(mc, "nowPlayingApplication")) return "";
+  return safe("liveBundleId", () => {
+    const npApp = safeCall(mc, "nowPlayingApplication");
+    if (!npApp) return "";
+    let bid = canCall(npApp, "bundleIdentifier") ? toSafeString(safeCall(npApp, "bundleIdentifier")).trim() : "";
+    if (!bid && canCall(npApp, "applicationBundleIdentifier")) {
+      bid = toSafeString(safeCall(npApp, "applicationBundleIdentifier")).trim();
+    }
+    return bid;
+  }, "");
+}
+
+function hasStandbyTrack() {
+  return !!(standbyCache.title || standbyCache.artist);
+}
+
+function getStandbyBundleCandidates() {
+  const out = [];
+  if (standbyCache.bundleId) out.push(standbyCache.bundleId);
+  if (standbyCache.parentBundleId && !out.includes(standbyCache.parentBundleId)) {
+    out.push(standbyCache.parentBundleId);
+  }
+  return out;
+}
+
+function loadStandbyCache() {
+  if (standbyCache.loaded) return;
+  standbyCache.loaded = true;
+  safe("loadStandbyCache", () => {
+    const UD = safeClass("NSUserDefaults");
+    const ud = UD ? safeCall(UD, "standardUserDefaults") : null;
+    if (!ud || !canCall(ud, "objectForKey:")) return;
+
+    const t = toSafeString(safeCall(ud, "objectForKey:", STANDBY_DEFAULTS_PREFIX + "title")).trim();
+    const a = toSafeString(safeCall(ud, "objectForKey:", STANDBY_DEFAULTS_PREFIX + "artist")).trim();
+    const b = toSafeString(safeCall(ud, "objectForKey:", STANDBY_DEFAULTS_PREFIX + "bundleId")).trim();
+    const p = toSafeString(safeCall(ud, "objectForKey:", STANDBY_DEFAULTS_PREFIX + "parentBundleId")).trim();
+    const d = safeCall(ud, "objectForKey:", STANDBY_DEFAULTS_PREFIX + "artData");
+
+    let dBytes = 0;
+    let validData = null;
+    if (d && canCall(d, "length")) {
+      const len = toSafeNumber(safeCall(d, "length"), 0);
+      if (len > 0 && len <= STANDBY_MAX_ART_BYTES) {
+        dBytes = len;
+        validData = d;
+      }
+    }
+
+    standbyCache.title = t;
+    standbyCache.artist = a;
+    standbyCache.bundleId = b;
+    standbyCache.parentBundleId = p;
+    standbyCache.artData = validData;
+    standbyCache.artBytes = dBytes;
+    standbyCache.artKey = (dBytes > 0) ? ("cache|" + t + "|" + a + "|" + dBytes) : "";
+
+    lastPersistedTitle = t;
+    lastPersistedArtist = a;
+    lastPersistedBundleId = b;
+    lastPersistedParentId = p;
+    lastPersistedArtKey = standbyCache.artKey;
+
+    if (t || a || b) {
+      debugLog("Loaded standby cache: title=" + JSON.stringify(t) + " bundle=" + (b || p || "(none)") +
+        " art=" + (dBytes > 0 ? (dBytes + "B") : "no"));
+    }
+  });
+}
+
+function persistStandbyDefaults() {
+  safe("persistStandbyCache", () => {
+    const UD = safeClass("NSUserDefaults");
+    const ud = UD ? safeCall(UD, "standardUserDefaults") : null;
+    if (!ud || !canCall(ud, "setObject:forKey:")) return;
+
+    if (standbyCache.title !== lastPersistedTitle) {
+      safeCall(ud, "setObject:forKey:", standbyCache.title, STANDBY_DEFAULTS_PREFIX + "title");
+      lastPersistedTitle = standbyCache.title;
+    }
+    if (standbyCache.artist !== lastPersistedArtist) {
+      safeCall(ud, "setObject:forKey:", standbyCache.artist, STANDBY_DEFAULTS_PREFIX + "artist");
+      lastPersistedArtist = standbyCache.artist;
+    }
+    if (standbyCache.bundleId !== lastPersistedBundleId) {
+      safeCall(ud, "setObject:forKey:", standbyCache.bundleId, STANDBY_DEFAULTS_PREFIX + "bundleId");
+      lastPersistedBundleId = standbyCache.bundleId;
+    }
+    if (standbyCache.parentBundleId !== lastPersistedParentId) {
+      safeCall(ud, "setObject:forKey:", standbyCache.parentBundleId, STANDBY_DEFAULTS_PREFIX + "parentBundleId");
+      lastPersistedParentId = standbyCache.parentBundleId;
+    }
+    if (standbyCache.artKey !== lastPersistedArtKey) {
+      if (standbyCache.artData && standbyCache.artBytes > 0 && standbyCache.artBytes <= STANDBY_MAX_ART_BYTES) {
+        safeCall(ud, "setObject:forKey:", standbyCache.artData, STANDBY_DEFAULTS_PREFIX + "artData");
+      } else if (canCall(ud, "removeObjectForKey:")) {
+        // Always clear stale persisted artwork if new artwork is missing or exceeds size cap
+        safeCall(ud, "removeObjectForKey:", STANDBY_DEFAULTS_PREFIX + "artData");
+      }
+      lastPersistedArtKey = standbyCache.artKey;
+    }
+  });
+}
+
+function updateStandbyCache(title, artist, bundleId, parentBundleId, artData, artBytes, artKey) {
+  let changed = false;
+  const sameMeta = title === standbyCache.title && artist === standbyCache.artist;
+
+  if (title && title !== standbyCache.title) {
+    standbyCache.title = title;
+    changed = true;
+  }
+  if ((artist || !sameMeta) && artist !== standbyCache.artist) {
+    standbyCache.artist = artist;
+    changed = true;
+  }
+  if (bundleId && bundleId !== standbyCache.bundleId) {
+    standbyCache.bundleId = bundleId;
+    if (!parentBundleId) standbyCache.parentBundleId = "";
+    changed = true;
+  }
+  if (parentBundleId && parentBundleId !== standbyCache.parentBundleId) {
+    standbyCache.parentBundleId = parentBundleId;
+    changed = true;
+  }
+  if (artData && artBytes > 0 && artKey && artKey !== standbyCache.artKey) {
+    standbyCache.artData = (artBytes <= STANDBY_MAX_ART_BYTES) ? artData : null;
+    standbyCache.artBytes = artBytes;
+    standbyCache.artKey = artKey;
+    standbyCache.appliedImg = null;
+    standbyCache.ambientImg = null;
+    standbyCache.accentColor = null;
+    changed = true;
+  } else if (!sameMeta && !artKey && standbyCache.artKey) {
+    // New track without artwork yet: keep previous cache until new artwork arrives or clears
+  }
+
+  if (changed) persistStandbyDefaults();
+}
+
+function captureActiveClientBundleId(mc, trackKey) {
+  const sbBid = getLiveNowPlayingBundleId(mc);
+  if (sbBid) {
+    updateStandbyCache("", "", sbBid, "", null, 0, "");
+  }
+  if (mrHasGetClient && (!sbBid || (trackKey && trackKey !== lastClientCaptureTrackKey))) {
+    lastClientCaptureTrackKey = trackKey || lastClientCaptureTrackKey;
+    requestNowPlayingClientBundleIds((mrIds) => {
+      if (!active || !mrIds) return;
+      const b = mrIds.bundleId || sbBid;
+      const p = mrIds.parentBundleId || "";
+      if (b || p) {
+        updateStandbyCache("", "", b, p, null, 0, "");
+      }
+    });
+  }
+}
+
 // ---------------- Media info extraction & state update ----------------
 function computeLiveElapsed() {
   if (!mediaState.hasTrack) return 0;
@@ -1635,13 +1855,43 @@ function applyMediaInfo(info, apiName, mcHint, preserveCachedArtwork) {
       }
     }
 
-    const hasTrack = !!(title || artist || artBytes > 0 || duration > 0 || (mcHint && mcHint.hasTrack));
+    const rawHasData = !!(title || artist || artBytes > 0 || duration > 0);
+    const hasTrack = !!(rawHasData || ((mcHint && mcHint.hasTrack) && !hasStandbyTrack()));
     const effectiveRate = Number.isFinite(rateRaw) ? rateRaw : (playing ? 1 : 0);
     const sameTrack = hasTrack && title === mediaState.title && artist === mediaState.artist;
     const holdSeekPos = !isScrubbing && sameTrack && (isSeeking || Date.now() < scrubHoldUntilMs);
     if (!sameTrack) {
       scrubHoldUntilMs = 0;
       lastTrackEndSyncKey = "";
+    }
+
+    if (!hasTrack && hasStandbyTrack()) {
+      // Player terminated / idle: preserve last cached track in Standby state (never revert to "Unknown Title")
+      mediaState.api = apiName;
+      mediaState.hasTrack = false;
+      mediaState.isStandby = true;
+      mediaState.isPlaying = false;
+      mediaState.title = standbyCache.title;
+      mediaState.artist = standbyCache.artist;
+      mediaState.duration = 0;
+      mediaState.elapsedBase = 0;
+      mediaState.timestampSec = 0;
+      mediaState.playbackRate = 0;
+      mediaState.hasArtwork = !!(standbyCache.appliedImg || standbyCache.artData);
+      mediaState.artworkBytes = standbyCache.artBytes;
+      mediaState.artworkKey = standbyCache.artKey;
+
+      const standbySig = [apiName, "standby", standbyCache.title, standbyCache.artist, standbyCache.artKey].join("|");
+      if (standbySig !== lastLoggedSignature) {
+        lastLoggedSignature = standbySig;
+        debugLog("Media update [api=" + apiName + "]: state=standby title=" +
+          JSON.stringify(standbyCache.title || "(none)") +
+          " bundle=" + (standbyCache.bundleId || standbyCache.parentBundleId || "(none)"));
+      }
+
+      renderMediaState(standbyCache.artData);
+      updateAutoHideState("media-standby", true);
+      return;
     }
 
     // Preserve already-cached artwork on same-track SBMediaController updates that omit ArtworkData
@@ -1654,6 +1904,7 @@ function applyMediaInfo(info, apiName, mcHint, preserveCachedArtwork) {
 
     mediaState.api = apiName;
     mediaState.hasTrack = hasTrack;
+    mediaState.isStandby = false;
     mediaState.isPlaying = hasTrack && playing;
     mediaState.title = title;
     mediaState.artist = artist;
@@ -1666,6 +1917,13 @@ function applyMediaInfo(info, apiName, mcHint, preserveCachedArtwork) {
     mediaState.hasArtwork = effectiveArtBytes > 0;
     mediaState.artworkBytes = effectiveArtBytes;
     mediaState.artworkKey = artKey;
+
+    if (hasTrack && (title || artist)) {
+      const mcNow = getMediaController();
+      const sbBid = getLiveNowPlayingBundleId(mcNow);
+      updateStandbyCache(title, artist, sbBid, "", artBytes > 0 ? artData : null, effectiveArtBytes, artKey);
+      captureActiveClientBundleId(mcNow, title + "|" + artist);
+    }
 
     const sig = [
       apiName,
@@ -1974,8 +2232,8 @@ function sendMediaRemoteCommand(mc, cmdCode, optionsDict, attempts) {
     }
   }
 
-  // Tier 2b: MediaRemote C API MRMediaRemoteSendCommand (only when already loaded & active session confirmed)
-  if (mrHasSendCmd && mrTools && typeof mrTools.C === "function") {
+  // Tier 2b: MediaRemote C API MRMediaRemoteSendCommand (skip cmdCode===0 because resident.js forbids first arg 0n)
+  if (cmdCode !== 0 && mrHasSendCmd && mrTools && typeof mrTools.C === "function") {
     try {
       let optsPtr = 0n;
       let keptDict = null;
@@ -2009,6 +2267,108 @@ function sendMediaRemoteCommand(mc, cmdCode, optionsDict, attempts) {
   return { ok: false, winner: "" };
 }
 
+function sendPlayCommandOnly(mc, attempts) {
+  if (mc && canCall(mc, "playForEventSource:")) {
+    const res = safeCall(mc, "playForEventSource:", 0);
+    attempts.push("SBMediaController.playForEventSource:(0)->" + String(res));
+    if (res === true || res === 1 || res === undefined) {
+      return { ok: true, winner: "SBMediaController.playForEventSource:" };
+    }
+  }
+  const mrPlay = sendMediaRemoteCommand(mc, MR_CMD_PLAY, null, attempts);
+  if (mrPlay.ok) return mrPlay;
+
+  // Fallback only when confirmed not playing so we never accidentally pause
+  const currentlyPlaying = !!(mc && canCall(mc, "isPlaying") && safeCall(mc, "isPlaying"));
+  if (!currentlyPlaying) {
+    if (mc && canCall(mc, "togglePlayPauseForEventSource:")) {
+      const res = safeCall(mc, "togglePlayPauseForEventSource:", 0);
+      attempts.push("SBMediaController.togglePlayPauseForEventSource:(0)->" + String(res));
+      return { ok: true, winner: "SBMediaController.togglePlayPauseForEventSource:" };
+    }
+    return sendMediaRemoteCommand(mc, MR_CMD_TOGGLE, null, attempts);
+  }
+  return { ok: false, winner: "" };
+}
+
+function launchAppAndDelayedPlay(candidates, rSeq, isNative, isMusicApp) {
+  if (!active || rSeq !== resumeSeq || !candidates.length) return;
+  const lSeq = ++appLaunchSeq;
+  debugLog("[RESUME] Launching cached app: " + candidates.join(" -> ") +
+    " (native=" + isNative + ", musicApp=" + isMusicApp + ")");
+  launchBundleIdCandidates(candidates, 0, lSeq, null);
+
+  const tryDelayedPlay = (attemptNum) => {
+    if (!active || rSeq !== resumeSeq) return;
+    const mcNow = getMediaController();
+    const playingNow = !!(mcNow && canCall(mcNow, "isPlaying") && safeCall(mcNow, "isPlaying"));
+    if (playingNow) {
+      debugLog("[RESUME] Playback already active after launch");
+      refreshMedia("resume-active", true);
+      return;
+    }
+    const liveNow = hasLiveMediaSession(mcNow);
+    const liveBid = getLiveNowPlayingBundleId(mcNow);
+    // Guard against Apple Music hijack: for 3rd-party apps, ONLY send delayed kMRPlay once a live
+    // Now Playing session is actually registered (and not hijacked by com.apple.Music)
+    const wrongNativeHijack = !isNative && liveBid && NATIVE_MEDIA_BUNDLES.has(liveBid);
+    const safeForPlay = isNative || (liveNow.hasActiveSession && !wrongNativeHijack);
+    if (safeForPlay) {
+      const playAttempts = [];
+      const res = sendPlayCommandOnly(mcNow, playAttempts);
+      debugLog("[RESUME] Delayed kMRPlay (try=" + attemptNum + "): ok=" + res.ok +
+        (res.winner ? (" via " + res.winner) : "") + " | live=" + liveNow.hasActiveSession);
+      after(0.4, () => {
+        if (active) refreshMedia("resume-post-play", true);
+      });
+    } else if (isMusicApp && attemptNum < 3) {
+      // Cold-starting 3rd-party music app may take 1.2..2.2s to register its Now Playing session
+      after(attemptNum === 1 ? 0.6 : 0.7, () => tryDelayedPlay(attemptNum + 1));
+    } else {
+      debugLog("[RESUME] Skipped blind kMRPlay (no live 3rd-party session; Apple Music mis-launch prevented)");
+    }
+  };
+
+  after(0.9, () => tryDelayedPlay(1));
+}
+
+function resumeFromStandby(mc) {
+  const candidates = getStandbyBundleCandidates();
+  if (!candidates.length) {
+    debugLog("[RESUME] Skipped: no cached lastBundleID");
+    return false;
+  }
+  const rSeq = ++resumeSeq;
+  const isNative = candidates.some(b => NATIVE_MEDIA_BUNDLES.has(b));
+  const isMusicApp = isNative || candidates.some(b => MUSIC_AUDIO_BUNDLES.has(b));
+
+  if (isNative) {
+    // Stage 1 (Native Apple media app): try background kMRPlay first; if not playing after 0.9s, launch & replay
+    const attempts = [];
+    const bgRes = sendPlayCommandOnly(mc, attempts);
+    debugLog("[RESUME] Stage 1 (native bg play): ok=" + bgRes.ok +
+      (bgRes.winner ? (" via " + bgRes.winner) : "") + " | bundle=" + candidates[0]);
+    after(0.9, () => {
+      if (!active || rSeq !== resumeSeq) return;
+      const mc2 = getMediaController();
+      const playingNow = !!(mc2 && canCall(mc2, "isPlaying") && safeCall(mc2, "isPlaying"));
+      if (playingNow) {
+        debugLog("[RESUME] Stage 1 succeeded in background");
+        refreshMedia("resume-bg-ok", true);
+        return;
+      }
+      debugLog("[RESUME] Stage 1 still idle after 0.9s -> launching native app");
+      launchAppAndDelayedPlay(candidates, rSeq, true, true);
+    });
+    return true;
+  }
+
+  // Stage 2 (3rd-party app with dead client): NEVER send raw kMRPlay first (prevents Apple Music mis-launch!)
+  debugLog("[RESUME] Stage 2 (3rd-party dead client): launching " + candidates[0] + " safely after 0.05s");
+  after(0.05, () => launchAppAndDelayedPlay(candidates, rSeq, false, isMusicApp));
+  return true;
+}
+
 function sendPlaybackCommand(action) {
   safe("cmd:" + action, () => {
     if (!active) return;
@@ -2017,6 +2377,7 @@ function sendPlaybackCommand(action) {
       return;
     }
     markUserInteractiveWake();
+    resumeSeq++;
 
     debugLog("[BTN 1/5] Tap detected: action=" + action);
     if (action === "prev") springButtonRelease(prevButton);
@@ -2027,15 +2388,18 @@ function sendPlaybackCommand(action) {
     const session = hasLiveMediaSession(mc);
     debugLog("[BTN 2/5] Pre-command state [" + action + "]: " + session.summary);
 
-    // Crash-prevention guard: when no active media app or track exists ("Not Playing"),
-    // skip sending media commands so SpringBoard never crashes on nil client state.
+    // Standby resume: when no live media client exists and user taps Play, run 2-stage app resume
     if (!session.hasActiveSession) {
+      if (action === "toggle" && resumeFromStandby(mc)) {
+        return;
+      }
       debugLog("[BTN 3/5] Skipped [" + action + "]: no active Now Playing app/track (safe idle guard)");
       debugLog("[BTN 4/5] No command executed");
       debugLog("[BTN 5/5] Done (idle state preserved)");
       return;
     }
 
+    const wasPlayingBeforeToggle = (action === "toggle") && !!session.sbIsPlaying;
     const attempts = [];
     let executed = false;
     let winner = "";
@@ -2088,6 +2452,33 @@ function sendPlaybackCommand(action) {
     debugLog("[BTN 4/5] Command finished [" + action + "]: ok=" + executed +
       (winner ? (" via " + winner) : "") +
       " | tried: " + (attempts.length ? attempts.join("; ") : "none"));
+
+    // Stage 1 fallback for alive-but-stale client: if user tapped Play (not Pause) and after 0.9s
+    // playback still hasn't started (e.g., suspended/dying client), launch lastBundleID & send delayed kMRPlay
+    if (action === "toggle" && !wasPlayingBeforeToggle) {
+      const rSeq = resumeSeq;
+      const liveBid = getLiveNowPlayingBundleId(mc);
+      const fallbackCandidates = [];
+      if (liveBid) fallbackCandidates.push(liveBid);
+      for (const cb of getStandbyBundleCandidates()) {
+        if (!fallbackCandidates.includes(cb)) fallbackCandidates.push(cb);
+      }
+      if (fallbackCandidates.length) {
+        const isNative = fallbackCandidates.some(b => NATIVE_MEDIA_BUNDLES.has(b));
+        const isMusicApp = isNative || fallbackCandidates.some(b => MUSIC_AUDIO_BUNDLES.has(b));
+        after(0.9, () => {
+          if (!active || rSeq !== resumeSeq || isSeeking || isScrubbing) return;
+          const mc2 = getMediaController();
+          const playingNow = !!(mc2 && canCall(mc2, "isPlaying") && safeCall(mc2, "isPlaying"));
+          if (playingNow) return;
+          const live2 = hasLiveMediaSession(mc2);
+          if (!live2.hasActiveSession || !live2.sbHasTrack || mediaState.isStandby) {
+            debugLog("[RESUME] Live client failed to resume after 0.9s -> launching " + fallbackCandidates[0]);
+            launchAppAndDelayedPlay(fallbackCandidates, rSeq, isNative, isMusicApp);
+          }
+        });
+      }
+    }
 
     // Do NOT start equalizer immediately; wait for real SBMediaController state confirmation
     after(0.3, () => {
@@ -2392,9 +2783,10 @@ function handleArtworkTap(sender) {
 
     const mc = getMediaController();
     const session = hasLiveMediaSession(mc);
-    if (!session.hasActiveSession && !mediaState.hasTrack) {
+    const cachedCandidates = getStandbyBundleCandidates();
+    if (!session.hasActiveSession && !mediaState.hasTrack && !cachedCandidates.length) {
       releaseArtworkTransform();
-      debugLog("[APP] Artwork tap ignored: no active Now Playing app/track");
+      debugLog("[APP] Artwork tap ignored: no active Now Playing app/track or standby cache");
       return;
     }
 
@@ -2406,22 +2798,26 @@ function handleArtworkTap(sender) {
     });
 
     // Priority 1: SBMediaController.sharedInstance.nowPlayingApplication.bundleIdentifier
-    let sbBundleId = "";
-    if (mc && canCall(mc, "nowPlayingApplication")) {
-      const npApp = safeCall(mc, "nowPlayingApplication");
-      if (npApp) {
-        if (canCall(npApp, "bundleIdentifier")) {
-          sbBundleId = toSafeString(safeCall(npApp, "bundleIdentifier")).trim();
-        }
-        if (!sbBundleId && canCall(npApp, "applicationBundleIdentifier")) {
-          sbBundleId = toSafeString(safeCall(npApp, "applicationBundleIdentifier")).trim();
-        }
-      }
-    }
+    const sbBundleId = getLiveNowPlayingBundleId(mc);
 
     const launchSeq = ++appLaunchSeq;
+    const launchCachedFallback = (excludeBid) => {
+      if (!active || launchSeq !== appLaunchSeq) return;
+      const list = cachedCandidates.filter(b => b && b !== excludeBid);
+      if (!list.length) {
+        debugLog("[APP] Could not resolve fallback Now Playing bundle identifier");
+        return;
+      }
+      debugLog("[APP] Launching cached standby bundleId: " + list.join(" -> "));
+      launchBundleIdCandidates(list, 0, launchSeq, null);
+    };
+
     const fallbackViaMediaRemote = (excludeBid) => {
       if (!active || launchSeq !== appLaunchSeq) return;
+      if (!session.hasActiveSession && cachedCandidates.length) {
+        launchCachedFallback(excludeBid);
+        return;
+      }
       requestNowPlayingClientBundleIds((mrIds) => {
         if (!active || launchSeq !== appLaunchSeq) return;
         const list = [];
@@ -2429,11 +2825,14 @@ function handleArtworkTap(sender) {
         if (mrIds.parentBundleId && mrIds.parentBundleId !== excludeBid && !list.includes(mrIds.parentBundleId)) {
           list.push(mrIds.parentBundleId);
         }
+        for (const cb of cachedCandidates) {
+          if (cb && cb !== excludeBid && !list.includes(cb)) list.push(cb);
+        }
         if (!list.length) {
           debugLog("[APP] Could not resolve fallback Now Playing bundle identifier");
           return;
         }
-        debugLog("[APP] Resolved Now Playing bundleId via MediaRemote: " + list.join(" -> "));
+        debugLog("[APP] Resolved Now Playing bundleId: " + list.join(" -> "));
         launchBundleIdCandidates(list, 0, launchSeq, null);
       });
     };
@@ -3183,6 +3582,7 @@ function registerObserversAndHooks() {
       homeScreenActive = false;
       stopProgressTimer();
       syncEqualizerState(false);
+      syncMarqueeState(false);
       stopHeartbeatTimer();
     });
 
@@ -3320,6 +3720,7 @@ function registerObserversAndHooks() {
           stopActiveSeek("screen-off");
           stopProgressTimer();
           syncEqualizerState(false);
+          syncMarqueeState(false);
           stopHeartbeatTimer();
           if (allowRetry) {
             // Secondary check catches Face ID / CoverSheet unlock animations that settle after 0.2s
@@ -3340,6 +3741,7 @@ function registerObserversAndHooks() {
         } else {
           stopProgressTimer();
           syncEqualizerState(false);
+          syncMarqueeState(false);
         }
       };
       const handleScreenStateChange = (trigger) => {
@@ -4747,6 +5149,305 @@ function setViewGeometrySafe(view, rect) {
   safeCall(view, "setCenter:", [rect[0] + rect[2] / 2, rect[1] + rect[3] / 2]);
 }
 
+// ---------------- HNPMarqueeLabel (Seamless CABasicAnimation Marquee + CAGradientLayer Edge Fade) ----------------
+function createMarqueeLabel(font, height, initialText) {
+  const UIColor = safeClass("UIColor");
+  const clearColor = UIColor ? safeCall(UIColor, "clearColor") : null;
+  const container = safeAllocInit("UIView", "initWithFrame:", [0, 0, 200, height]);
+  const track = safeAllocInit("UIView", "initWithFrame:", [0, 0, 200, height]);
+  const l1 = safeAllocInit("UILabel", "initWithFrame:", [0, 0, 200, height]);
+  const l2 = safeAllocInit("UILabel", "initWithFrame:", [0, 0, 200, height]);
+  if (!container || !track || !l1 || !l2) return null;
+
+  safeCall(container, "setClipsToBounds:", true);
+  safeCall(container, "setUserInteractionEnabled:", false);
+  if (clearColor) safeCall(container, "setBackgroundColor:", clearColor);
+  const cLayer = safeCall(container, "layer");
+  if (cLayer) safeCall(cLayer, "setMasksToBounds:", true);
+  if (canCall(container, "setContentCompressionResistancePriority:forAxis:")) {
+    safeCall(container, "setContentCompressionResistancePriority:forAxis:", 250, 0); // Horizontal: yield to artwork & equalizer
+    safeCall(container, "setContentCompressionResistancePriority:forAxis:", 750, 1);
+  }
+
+  safeCall(track, "setClipsToBounds:", false);
+  safeCall(track, "setUserInteractionEnabled:", false);
+  if (clearColor) safeCall(track, "setBackgroundColor:", clearColor);
+  safeCall(container, "addSubview:", track);
+
+  const text = initialText || "";
+  for (const lbl of [l1, l2]) {
+    safeCall(lbl, "setText:", text);
+    safeCall(lbl, "setNumberOfLines:", 1);
+    safeCall(lbl, "setTextAlignment:", 0);
+    safeCall(lbl, "setLineBreakMode:", 4);
+    safeCall(lbl, "setUserInteractionEnabled:", false);
+    if (font) safeCall(lbl, "setFont:", font);
+    safeCall(track, "addSubview:", lbl);
+  }
+  safeCall(l2, "setHidden:", true);
+
+  return {
+    container,
+    track,
+    label1: l1,
+    label2: l2,
+    maskLayer: null,
+    maskMode: "none",
+    maskWidth: 0,
+    text,
+    height,
+    containerWidth: 0,
+    textWidth: 0,
+    isOverflowing: false,
+    isRunning: false,
+    animToken: 0,
+    timerStop: null
+  };
+}
+
+function stopMarqueeTimer(m) {
+  if (!m || !m.timerStop) return;
+  const fn = m.timerStop;
+  m.timerStop = null;
+  if (typeof fn === "function") safe("stopMarqueeTimer", () => fn());
+}
+
+function applyMarqueeFadeMask(m, mode) {
+  if (!m || !m.container) return;
+  if (mode === m.maskMode && Math.abs(m.maskWidth - m.containerWidth) < 0.5) return;
+  safe("marqueeMask", () => {
+    const cLayer = safeCall(m.container, "layer");
+    if (!cLayer) return;
+    if (mode === "none" || !(m.containerWidth > 0)) {
+      safeCall(cLayer, "setMask:", null);
+      m.maskMode = "none";
+      m.maskWidth = m.containerWidth;
+      return;
+    }
+    const UIColor = safeClass("UIColor");
+    const CAGradient = safeClass("CAGradientLayer");
+    if (!UIColor || !CAGradient) return;
+    const solid = safeCall(UIColor, "whiteColor");
+    const clear = safeCall(UIColor, "clearColor");
+    const cgSolid = solid ? safeCall(solid, "CGColor") : null;
+    const cgClear = clear ? safeCall(clear, "CGColor") : null;
+    if (!cgSolid || !cgClear || typeof cgSolid === "number" || typeof cgClear === "number") return;
+
+    if (!m.maskLayer) {
+      m.maskLayer = safeCall(CAGradient, "layer");
+      if (!m.maskLayer) return;
+      safeCall(m.maskLayer, "setStartPoint:", [0.0, 0.5]);
+      safeCall(m.maskLayer, "setEndPoint:", [1.0, 0.5]);
+    }
+    const fadeFrac = Math.min(0.22, Math.max(0.06, UI.marqueeFadeWidth / Math.max(1, m.containerWidth)));
+    const rightStop = Number((1.0 - fadeFrac).toFixed(4));
+    const leftStop = Number(fadeFrac.toFixed(4));
+
+    safeCall(m.maskLayer, "setFrame:", [0, 0, m.containerWidth, m.height]);
+    if (mode === "both") {
+      safeCall(m.maskLayer, "setColors:", [cgClear, cgSolid, cgSolid, cgClear]);
+      safeCall(m.maskLayer, "setLocations:", [0.0, leftStop, rightStop, 1.0]);
+    } else {
+      safeCall(m.maskLayer, "setColors:", [cgSolid, cgSolid, cgClear]);
+      safeCall(m.maskLayer, "setLocations:", [0.0, rightStop, 1.0]);
+    }
+    safeCall(cLayer, "setMask:", m.maskLayer);
+    m.maskMode = mode;
+    m.maskWidth = m.containerWidth;
+  });
+}
+
+function measureMarqueeWidth(m) {
+  if (!m || !m.label1 || !m.text) return 0;
+  return safe("marqueeMeasure", () => {
+    if (canCall(m.label1, "sizeThatFits:")) {
+      const sz = safeCall(m.label1, "sizeThatFits:", [10000, m.height]);
+      if (Array.isArray(sz) && sz.length >= 2 && Number.isFinite(sz[0]) && sz[0] >= 0) {
+        return Math.ceil(sz[0]);
+      }
+    }
+    if (canCall(m.label1, "intrinsicContentSize")) {
+      const sz = safeCall(m.label1, "intrinsicContentSize");
+      if (Array.isArray(sz) && sz.length >= 2 && Number.isFinite(sz[0]) && sz[0] >= 0) {
+        return Math.ceil(sz[0]);
+      }
+    }
+    return 0;
+  }, 0);
+}
+
+function resetMarqueeTrack(m) {
+  if (!m || !m.track) return;
+  safe("marqueeResetTrack", () => {
+    const tLayer = safeCall(m.track, "layer");
+    if (tLayer && canCall(tLayer, "removeAnimationForKey:")) {
+      safeCall(tLayer, "removeAnimationForKey:", MARQUEE_ANIM_KEY);
+    }
+    safeCall(m.track, "setTransform:", [1, 0, 0, 1, 0, 0]);
+  });
+}
+
+function stopMarquee(m) {
+  if (!m) return;
+  m.animToken++;
+  m.isRunning = false;
+  stopMarqueeTimer(m);
+  resetMarqueeTrack(m);
+  applyMarqueeFadeMask(m, m.isOverflowing ? "right" : "none");
+}
+
+function runMarqueeCycle(m, token) {
+  if (!active || !m || !m.isRunning || !m.isOverflowing || token !== m.animToken || !isHomeScreenVisible()) {
+    if (m && token === m.animToken) stopMarquee(m);
+    return;
+  }
+  applyMarqueeFadeMask(m, "right");
+  stopMarqueeTimer(m);
+  m.timerStop = after(UI.marqueePauseDuration, () => {
+    m.timerStop = null;
+    if (!active || !m || !m.isRunning || !m.isOverflowing || token !== m.animToken || !isHomeScreenVisible()) {
+      if (m && token === m.animToken) stopMarquee(m);
+      return;
+    }
+    const labelW = Math.max(m.textWidth, Math.ceil(m.containerWidth) + 1);
+    const dist = labelW + UI.marqueeGap;
+    const scrollDur = Number(Math.max(0.8, dist / UI.marqueeSpeed).toFixed(3));
+    applyMarqueeFadeMask(m, "both");
+
+    let usedCA = false;
+    safe("marqueeCA", () => {
+      const tLayer = safeCall(m.track, "layer");
+      const CABasic = safeClass("CABasicAnimation");
+      if (!tLayer || !CABasic || !canCall(tLayer, "addAnimation:forKey:")) return;
+      const anim = safeCall(CABasic, "animationWithKeyPath:", "transform.translation.x");
+      if (!anim) return;
+      safeCall(anim, "setFromValue:", makeNSNumber(0));
+      safeCall(anim, "setToValue:", makeNSNumber(-dist));
+      safeCall(anim, "setDuration:", scrollDur);
+      safeCall(anim, "setRemovedOnCompletion:", false);
+      safeCall(anim, "setFillMode:", "forwards");
+      const CAMTF = safeClass("CAMediaTimingFunction");
+      if (CAMTF) {
+        const linear = safeCall(CAMTF, "functionWithName:", "linear");
+        if (linear) safeCall(anim, "setTimingFunction:", linear);
+      }
+      const actualDur = canCall(anim, "duration") ? toSafeNumber(safeCall(anim, "duration"), NaN) : scrollDur;
+      if (!Number.isFinite(actualDur) || Math.abs(actualDur - scrollDur) > 0.15) return;
+      safeCall(tLayer, "removeAnimationForKey:", MARQUEE_ANIM_KEY);
+      safeCall(tLayer, "addAnimation:forKey:", anim, MARQUEE_ANIM_KEY);
+      usedCA = true;
+    });
+
+    if (!usedCA) {
+      safe("marqueeUIAnim", () => {
+        const UIV = safeClass("UIView");
+        if (UIV && canCall(UIV, "beginAnimations:context:") && canCall(UIV, "commitAnimations")) {
+          safeCall(UIV, "beginAnimations:context:", null, null);
+          safeCall(UIV, "setAnimationDuration:", scrollDur);
+          if (canCall(UIV, "setAnimationCurve:")) safeCall(UIV, "setAnimationCurve:", 3); // Linear
+          safeCall(m.track, "setTransform:", [1, 0, 0, 1, -dist, 0]);
+          safeCall(UIV, "commitAnimations");
+        }
+      });
+    }
+
+    // Wait +50ms past scrollDur so CABasicAnimation (fillMode=forwards) has 100% settled at -dist before resetting
+    m.timerStop = after(scrollDur + 0.05, () => {
+      m.timerStop = null;
+      if (!active || !m || !m.isRunning || !m.isOverflowing || token !== m.animToken || !isHomeScreenVisible()) {
+        if (m && token === m.animToken) stopMarquee(m);
+        return;
+      }
+      // Label2 just reached x=0 (pixel-identical to label1 at x=0): snap back seamlessly & pause 2.5s
+      resetMarqueeTrack(m);
+      runMarqueeCycle(m, token);
+    });
+  });
+}
+
+function startMarquee(m) {
+  if (!m || !m.isOverflowing || !active || !isHomeScreenVisible()) return;
+  if (m.isRunning) return;
+  m.isRunning = true;
+  const token = ++m.animToken;
+  stopMarqueeTimer(m);
+  resetMarqueeTrack(m);
+  runMarqueeCycle(m, token);
+}
+
+function updateMarqueeLayout(m, forceRestart) {
+  if (!m || !m.container) return;
+  safe("marqueeLayout", () => {
+    stopMarquee(m);
+    m.textWidth = measureMarqueeWidth(m);
+    m.isOverflowing = !!(m.text && m.containerWidth > 0 && m.textWidth > m.containerWidth + 0.5);
+
+    if (!m.isOverflowing) {
+      const w = Math.max(0, m.containerWidth);
+      safeCall(m.label1, "setLineBreakMode:", 4);
+      safeCall(m.label1, "setFrame:", [0, 0, w, m.height]);
+      safeCall(m.label2, "setHidden:", true);
+      safeCall(m.track, "setFrame:", [0, 0, w, m.height]);
+      applyMarqueeFadeMask(m, "none");
+    } else {
+      const labelW = Math.max(m.textWidth, Math.ceil(m.containerWidth) + 1);
+      const dist = labelW + UI.marqueeGap;
+      safeCall(m.label1, "setLineBreakMode:", 2); // Clip (no truncation ellipsis)
+      safeCall(m.label2, "setLineBreakMode:", 2);
+      safeCall(m.label1, "setFrame:", [0, 0, labelW, m.height]);
+      safeCall(m.label2, "setFrame:", [dist, 0, labelW, m.height]);
+      safeCall(m.label2, "setHidden:", false);
+      safeCall(m.track, "setFrame:", [0, 0, dist + labelW, m.height]);
+      applyMarqueeFadeMask(m, "right");
+      if (forceRestart && isHomeScreenVisible()) {
+        startMarquee(m);
+      }
+    }
+  });
+}
+
+function layoutMarqueeFrame(m, rect) {
+  if (!m || !m.container) return;
+  safeCall(m.container, "setFrame:", rect);
+  const newW = rect[2];
+  const widthChanged = Math.abs(newW - m.containerWidth) > 0.5;
+  m.containerWidth = newW;
+  if (widthChanged) {
+    updateMarqueeLayout(m, true);
+  }
+}
+
+function setMarqueeText(m, text) {
+  if (!m || !m.label1 || !m.label2) return;
+  const next = text || "";
+  if (next === m.text) return;
+  m.text = next;
+  safeCall(m.label1, "setText:", next);
+  safeCall(m.label2, "setText:", next);
+  updateMarqueeLayout(m, true);
+}
+
+function applyMarqueeStyle(m, color, useShadow) {
+  if (!m) return;
+  for (const lbl of [m.label1, m.label2]) {
+    if (!lbl) continue;
+    if (color) safeCall(lbl, "setTextColor:", color);
+    applyMicroTextShadow(lbl, useShadow);
+  }
+}
+
+function syncMarqueeState(shouldRun) {
+  const allow = !!(shouldRun && active);
+  for (const m of [titleMarquee, artistMarquee]) {
+    if (!m) continue;
+    if (allow && m.isOverflowing) {
+      startMarquee(m);
+    } else {
+      stopMarquee(m);
+    }
+  }
+}
+
 function layoutCardSubviews(w, h) {
   lastCardHeight = h;
   const padX = UI.padX;
@@ -4792,8 +5493,8 @@ function layoutCardSubviews(w, h) {
   const blockH = UI.titleHeight + UI.titleArtistGap + UI.artistHeight;
   const titleY = topY + Math.round((artSize - blockH) / 2);
 
-  if (titleLabel) safeCall(titleLabel, "setFrame:", [textX, titleY, textW, UI.titleHeight]);
-  if (artistLabel) safeCall(artistLabel, "setFrame:", [textX, Math.round(titleY + UI.titleHeight + UI.titleArtistGap), textW, UI.artistHeight]);
+  if (titleMarquee) layoutMarqueeFrame(titleMarquee, [textX, titleY, textW, UI.titleHeight]);
+  if (artistMarquee) layoutMarqueeFrame(artistMarquee, [textX, Math.round(titleY + UI.titleHeight + UI.titleArtistGap), textW, UI.artistHeight]);
   if (eqContainer) {
     safeCall(eqContainer, "setFrame:", [
       w - padX - eqW,
@@ -4873,12 +5574,10 @@ function applyThemeColors(choice) {
     safeCall(ambientArtView, "setAlpha:", ambAlpha);
   }
   const useTextShadow = !isLightStyle(choice);
-  if (titleLabel && titleColor) safeCall(titleLabel, "setTextColor:", titleColor);
-  if (artistLabel && artistColor) safeCall(artistLabel, "setTextColor:", artistColor);
+  applyMarqueeStyle(titleMarquee, titleColor, useTextShadow);
+  applyMarqueeStyle(artistMarquee, artistColor, useTextShadow);
   if (elapsedLabel && timeColor) safeCall(elapsedLabel, "setTextColor:", timeColor);
   if (remainingLabel && timeColor) safeCall(remainingLabel, "setTextColor:", timeColor);
-  applyMicroTextShadow(titleLabel, useTextShadow);
-  applyMicroTextShadow(artistLabel, useTextShadow);
   applyMicroTextShadow(elapsedLabel, useTextShadow);
   applyMicroTextShadow(remainingLabel, useTextShadow);
   if (progressTrack && trackColor) safeCall(progressTrack, "setBackgroundColor:", trackColor);
@@ -5057,27 +5756,17 @@ function buildCard(frame) {
     }
   }
 
-  // 3. Title (SF Pro Semibold, alpha 0.95) & Artist (SF Pro Regular, alpha 0.60)
-  const tLbl = safeAllocInit("UILabel", "initWithFrame:", [0, 0, 200, UI.titleHeight]);
-  if (tLbl) {
-    safeCall(tLbl, "setText:", "Not Playing");
-    safeCall(tLbl, "setNumberOfLines:", 1);
-    safeCall(tLbl, "setLineBreakMode:", 4); // NSLineBreakByTruncatingTail
-    safeCall(tLbl, "setUserInteractionEnabled:", false);
-    const f = makeFont(UI.titleFontSize, UI.titleFontWeight, false);
-    if (f) safeCall(tLbl, "setFont:", f);
-    safeCall(body, "addSubview:", tLbl);
+  // 3. Title (SF Pro Semibold, alpha 0.92) & Artist (SF Pro Regular, alpha 0.58) with HNPMarqueeLabel
+  const initTitle = hasStandbyTrack() ? (standbyCache.title || "Not Playing") : "Not Playing";
+  const initArtist = hasStandbyTrack() ? (standbyCache.artist || "") : "";
+  const tMarq = createMarqueeLabel(makeFont(UI.titleFontSize, UI.titleFontWeight, false), UI.titleHeight, initTitle);
+  if (tMarq && tMarq.container) {
+    safeCall(body, "addSubview:", tMarq.container);
   }
 
-  const aLbl = safeAllocInit("UILabel", "initWithFrame:", [0, 0, 200, UI.artistHeight]);
-  if (aLbl) {
-    safeCall(aLbl, "setText:", "");
-    safeCall(aLbl, "setNumberOfLines:", 1);
-    safeCall(aLbl, "setLineBreakMode:", 4);
-    safeCall(aLbl, "setUserInteractionEnabled:", false);
-    const f = makeFont(UI.artistFontSize, UI.artistFontWeight, false);
-    if (f) safeCall(aLbl, "setFont:", f);
-    safeCall(body, "addSubview:", aLbl);
+  const aMarq = createMarqueeLabel(makeFont(UI.artistFontSize, UI.artistFontWeight, false), UI.artistHeight, initArtist);
+  if (aMarq && aMarq.container) {
+    safeCall(body, "addSubview:", aMarq.container);
   }
 
   // 4. Dynamic 120Hz GPU 6-bar Equalizer (26pt tall container, 24pt full-height base capsule bars scaled symmetrically)
@@ -5192,8 +5881,8 @@ function buildCard(frame) {
   artworkShadowView = artShadow;
   artworkView = art;
   artworkButton = artBtn;
-  titleLabel = tLbl;
-  artistLabel = aLbl;
+  titleMarquee = tMarq;
+  artistMarquee = aMarq;
   eqContainer = eqHost;
   eqBars = builtBars;
   isWaveformAnimating = false;
@@ -5256,15 +5945,19 @@ function renderProgressOnly() {
 function renderMediaState(artData) {
   if (!cardView) return;
   safe("renderMedia", () => {
-    const titleText = mediaState.hasTrack ? (mediaState.title || "Unknown Title") : "Not Playing";
-    const artistText = mediaState.hasTrack ? (mediaState.artist || "") : "";
+    const titleText = mediaState.hasTrack
+      ? (mediaState.title || standbyCache.title || "Not Playing")
+      : (mediaState.isStandby ? (standbyCache.title || "Not Playing") : "Not Playing");
+    const artistText = mediaState.hasTrack
+      ? (mediaState.artist || "")
+      : (mediaState.isStandby ? (standbyCache.artist || "") : "");
 
-    if (titleLabel && titleText !== lastRenderedTitle) {
-      safeCall(titleLabel, "setText:", titleText);
+    if (titleMarquee && titleText !== lastRenderedTitle) {
+      setMarqueeText(titleMarquee, titleText);
       lastRenderedTitle = titleText;
     }
-    if (artistLabel && artistText !== lastRenderedArtist) {
-      safeCall(artistLabel, "setText:", artistText);
+    if (artistMarquee && artistText !== lastRenderedArtist) {
+      setMarqueeText(artistMarquee, artistText);
       lastRenderedArtist = artistText;
     }
 
@@ -5283,15 +5976,22 @@ function renderMediaState(artData) {
       lastRenderedArtworkKey = mediaState.artworkKey;
       let appliedImg = null;
       let ambientImg = null;
-      if (artData) {
-        const UIImage = safeClass("UIImage");
-        const full = UIImage ? safeCall(UIImage, "imageWithData:", artData) : null;
-        if (full) {
-          appliedImg = (canCall(full, "imageByPreparingThumbnailOfSize:") &&
-            safeCall(full, "imageByPreparingThumbnailOfSize:", [UI.artworkThumbPx, UI.artworkThumbPx])) || full;
-          // Tiny 24x24 thumbnail bilinearly stretched behind ultra-thin blur for soft ambient glass tint
-          ambientImg = (canCall(full, "imageByPreparingThumbnailOfSize:") &&
-            safeCall(full, "imageByPreparingThumbnailOfSize:", [UI.ambientThumbPx, UI.ambientThumbPx])) || appliedImg;
+      const useCachedMem = !!(mediaState.artworkKey && mediaState.artworkKey === standbyCache.artKey && standbyCache.appliedImg);
+      if (useCachedMem) {
+        appliedImg = standbyCache.appliedImg;
+        ambientImg = standbyCache.ambientImg || appliedImg;
+      } else {
+        const srcData = artData || ((mediaState.isStandby || mediaState.artworkKey === standbyCache.artKey) ? standbyCache.artData : null);
+        if (srcData) {
+          const UIImage = safeClass("UIImage");
+          const full = UIImage ? safeCall(UIImage, "imageWithData:", srcData) : null;
+          if (full) {
+            appliedImg = (canCall(full, "imageByPreparingThumbnailOfSize:") &&
+              safeCall(full, "imageByPreparingThumbnailOfSize:", [UI.artworkThumbPx, UI.artworkThumbPx])) || full;
+            // Tiny 24x24 thumbnail bilinearly stretched behind ultra-thin blur for soft ambient glass tint
+            ambientImg = (canCall(full, "imageByPreparingThumbnailOfSize:") &&
+              safeCall(full, "imageByPreparingThumbnailOfSize:", [UI.ambientThumbPx, UI.ambientThumbPx])) || appliedImg;
+          }
         }
       }
       if (appliedImg) {
@@ -5300,8 +6000,15 @@ function renderMediaState(artData) {
         if (ambientArtView) safeCall(ambientArtView, "setImage:", ambientImg);
         if (mediaState.artworkKey !== eqArtworkAccentKey) {
           eqArtworkAccentKey = mediaState.artworkKey;
-          eqArtworkAccentColor = extractArtworkAccentColor(ambientImg || appliedImg);
+          eqArtworkAccentColor = (useCachedMem && standbyCache.accentColor)
+            ? standbyCache.accentColor
+            : extractArtworkAccentColor(ambientImg || appliedImg);
           applyWaveformBarColor(currentBlurChoice);
+        }
+        if (mediaState.artworkKey && mediaState.artworkKey === standbyCache.artKey) {
+          standbyCache.appliedImg = appliedImg;
+          standbyCache.ambientImg = ambientImg;
+          standbyCache.accentColor = eqArtworkAccentColor;
         }
       } else {
         safeCall(artworkView, "setContentMode:", 4); // Center
@@ -5335,6 +6042,7 @@ function detach(reason) {
     stopHeartbeatTimer();
     stopProgressTimer();
     syncEqualizerState(false);
+    syncMarqueeState(false);
     stopEqMirrorTimer();
     stopEqFallbackTimer();
     unregisterObservers();
@@ -5366,6 +6074,8 @@ function detach(reason) {
       }
     }
     for (const bar of eqBars) clearLayerAnimations(bar);
+    if (titleMarquee) clearLayerAnimations(titleMarquee.track);
+    if (artistMarquee) clearLayerAnimations(artistMarquee.track);
     clearLayerAnimations(artworkShadowView);
     clearLayerAnimations(glassBody);
     clearLayerAnimations(cardView);
@@ -5397,8 +6107,8 @@ function detach(reason) {
     artworkShadowView = null;
     artworkView = null;
     artworkButton = null;
-    titleLabel = null;
-    artistLabel = null;
+    titleMarquee = null;
+    artistMarquee = null;
     eqContainer = null;
     eqBars = [];
     isWaveformAnimating = false;
@@ -5455,6 +6165,7 @@ function detach(reason) {
     mrCmdsLastMs = 0;
     mrSupportedCmdsPendingCb = null;
     appLaunchSeq++;
+    resumeSeq++;
     lastTrackEndSyncKey = "";
     homeScreenActive = true;
     displayOff = false;
@@ -5546,6 +6257,7 @@ function attach(reason) {
       inspectAndHookAncestorLongPressDelegates();
       reconcileStaleOverlayFlags();
       applyCardPageVisibility("attach", false);
+      syncMarqueeState(isHomeScreenVisible());
       startHeartbeatTimer();
       refreshMedia("attach", true);
 
@@ -5611,6 +6323,7 @@ function updateLayoutAndStyle(force) {
 }
 
 // ---------------- Startup & Lifecycle ----------------
+loadStandbyCache();
 initMediaRemoteBridge();
 const mcProbe = getMediaController();
 const modeLabel = (typeof newClass === "function") ? "resident" : "bridge";
