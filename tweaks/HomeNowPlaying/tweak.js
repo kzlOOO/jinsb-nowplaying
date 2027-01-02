@@ -1,4 +1,4 @@
-// HomeNowPlaying (v1.3.0) for jinsb
+// HomeNowPlaying (v1.3.1) for jinsb
 // Target: iPhone 17 Pro / iOS 27.2.1 (SpringBoard Home Screen icon pages dock area)
 // Native iOS 27 Liquid Glass Now Playing card:
 //   - Attached directly to SBRootFolderView for guaranteed button & scrub bar hit-testing across all icon pages
@@ -12,7 +12,7 @@
 //   - Production logging (1-line startup summary + errors only by default; optional Debug Logging switch)
 // Compatible with both resident mode (resident.js) and bridge mode (Script.m).
 
-const VERSION = "1.3.0";
+const VERSION = "1.3.1";
 const TAG = 0x484E50;          // "HNP" (4738640)
 const BTN_PREV_TAG = 0x484E51;
 const BTN_TOGGLE_TAG = 0x484E52;
@@ -84,7 +84,8 @@ const UI = {
   marqueeGap: 36,              // pt gap between looping marquee copies
   marqueePauseDuration: 2.5,   // sec leading pause before scrolling
   marqueeSpeed: 32,            // pt/sec smooth marquee scroll speed (30..35)
-  marqueeFadeWidth: 14,        // pt edge fade mask width when overflowing
+  marqueeLeftPad: 10,          // pt left clip expansion inside artworkGap (4pt clear of artwork)
+  marqueeFadeWidth: 12,        // pt trailing edge fade mask width when overflowing
 
   // Expressive 6-bar Equalizer (24pt host, 21pt max bars, 2.5pt rounded capsules, ~3.4pt resting dots)
   // Priority 1: Read-only live mirroring from an existing visible MRUWaveformView (Dynamic Island; ZERO alloc/init)
@@ -186,6 +187,7 @@ const UI = {
   seekRateNormal: 12.0,        // timer-fallback speed during first 2s (3s per 0.25s = 12s/s)
   seekRateFast: 24.0,          // accelerated timer-fallback speed after 2s hold (6s per 0.25s = 24s/s)
   seekAccelDelayMs: 2000,      // hold duration before accelerating 3s -> 6s equivalent speed
+  seekPlayHoldGraceSec: 0.6,   // post-seek grace window preserving preSeekIsPlaying against rebuffer flicker
   jiggleBlockDuration: 0.25,   // custom card-root long-press duration to block Home Screen jiggle mode
   jiggleBlockMovement: 10.0,   // allowable movement (pt) before cancelling jiggle-block recognizer
 
@@ -306,6 +308,9 @@ let impactGenerator = null;
 let isScrubbing = false;
 let scrubRatio = 0;
 let scrubHoldUntilMs = 0;
+let preSeekIsPlaying = null;   // preserved play/pause state during scrub/seek + 0.6s post-seek grace window
+let seekPlayHoldUntilMs = 0;
+let seekPlayHoldToken = 0;
 let isSeeking = false;
 let seekDirection = 0;         // -1 = rewind, +1 = fast-forward, 0 = idle
 let seekMode = "none";         // "none" | "pending" | "native" | "timer"
@@ -972,12 +977,63 @@ function evaluateHomeIconPageState() {
   }, { visible: true, reason: "eval-fallback" });
 }
 
+// ---------------- Seek Play/Pause State Hold (prevents rebuffer icon/spectrum flicker) ----------------
+function isSeekPlayHoldActive() {
+  return preSeekIsPlaying !== null && (isScrubbing || isSeeking || Date.now() < seekPlayHoldUntilMs);
+}
+
+function effectiveDisplayIsPlaying() {
+  return (mediaState.hasTrack && isSeekPlayHoldActive()) ? !!preSeekIsPlaying : !!mediaState.isPlaying;
+}
+
+function clearSeekPlayStateHold() {
+  preSeekIsPlaying = null;
+  seekPlayHoldUntilMs = 0;
+  seekPlayHoldToken++;
+}
+
+function beginSeekPlayStateHold() {
+  if (preSeekIsPlaying === null) {
+    preSeekIsPlaying = !!mediaState.isPlaying;
+  }
+  seekPlayHoldUntilMs = 0;
+  seekPlayHoldToken++;
+}
+
+function extendSeekPlayStateHold(graceSec) {
+  if (preSeekIsPlaying === null) {
+    preSeekIsPlaying = !!mediaState.isPlaying;
+  }
+  const waitSec = (typeof graceSec === "number" && graceSec > 0) ? graceSec : UI.seekPlayHoldGraceSec;
+  seekPlayHoldUntilMs = Date.now() + Math.round(waitSec * 1000);
+  const token = ++seekPlayHoldToken;
+  after(waitSec + 0.02, () => {
+    if (!active || token !== seekPlayHoldToken) return;
+    if (isScrubbing || isSeeking) return;
+    preSeekIsPlaying = null;
+    seekPlayHoldUntilMs = 0;
+    const mc = getMediaController();
+    if (mc && canCall(mc, "isPlaying")) {
+      const livePlaying = !!safeCall(mc, "isPlaying");
+      if (mediaState.hasTrack && livePlaying !== mediaState.isPlaying) {
+        mediaState.isPlaying = livePlaying;
+        mediaState.playbackRate = livePlaying ? 1 : 0;
+      }
+    }
+    renderMediaState(null);
+    updateAutoHideState("seek-grace-end", true);
+    if (!isSleepingForMedia()) {
+      refreshMedia("seek-grace-end", true);
+    }
+  });
+}
+
 // Auto-Hide manager: ONLY updates isIdleHidden — NEVER evaluates page/Today/Library/Folder state!
 function updateAutoHideState(trigger, animated) {
   safe("autoHide", () => {
     const mins = prefNumber("autoHideMinutes", 0, 30, UI.defaultAutoHideMinutes);
 
-    if (mediaState.isPlaying) {
+    if (effectiveDisplayIsPlaying()) {
       const wasIdleHidden = isIdleHidden;
       pausedSinceMs = 0;
       autoHideTimerToken++;
@@ -1479,18 +1535,20 @@ function startHeartbeatTimer() {
 
 function syncProgressTimerState() {
   const visible = isHomeScreenVisible();
+  const displayPlaying = effectiveDisplayIsPlaying();
   const shouldTick = active &&
     mediaState.hasTrack &&
     mediaState.isPlaying &&
     mediaState.duration > 0 &&
     !isSeeking &&
+    !isScrubbing &&
     visible;
 
   if (shouldTick && !progressTimerStop) {
     progressTimerStop = every(1, () => {
-      if (!active || !mediaState.isPlaying || isSeeking || !isHomeScreenVisible()) {
+      if (!active || !mediaState.isPlaying || isSeeking || isScrubbing || !isHomeScreenVisible()) {
         stopProgressTimer();
-        syncEqualizerState(false);
+        syncEqualizerState(active && mediaState.hasTrack && effectiveDisplayIsPlaying() && isHomeScreenVisible());
         return;
       }
       renderProgressOnly();
@@ -1512,8 +1570,8 @@ function syncProgressTimerState() {
     stopProgressTimer();
   }
 
-  // Only run musical equalizer when playing + visible + not scrubbing + not seeking (0% CPU otherwise)
-  syncEqualizerState(active && mediaState.hasTrack && mediaState.isPlaying && visible && !isScrubbing && !isSeeking);
+  // Keep equalizer aligned with effectiveDisplayIsPlaying (holds preSeekIsPlaying during scrub/seek & 0.6s grace)
+  syncEqualizerState(active && mediaState.hasTrack && displayPlaying && visible);
   // Only run marquee scrolling while card is actually visible on Home Screen (0% CPU when hidden/locked/in-app)
   syncMarqueeState(visible);
 }
@@ -1866,6 +1924,7 @@ function applyMediaInfo(info, apiName, mcHint, preserveCachedArtwork) {
     }
 
     if (!hasTrack && hasStandbyTrack()) {
+      clearSeekPlayStateHold();
       // Player terminated / idle: preserve last cached track in Standby state (never revert to "Unknown Title")
       mediaState.api = apiName;
       mediaState.hasTrack = false;
@@ -2378,6 +2437,12 @@ function sendPlaybackCommand(action) {
     }
     markUserInteractiveWake();
     resumeSeq++;
+    // Explicit Play/Pause tap immediately cancels any post-seek play-state hold so UI updates right away
+    if (action === "toggle" && preSeekIsPlaying !== null) {
+      clearSeekPlayStateHold();
+      renderMediaState(null);
+      syncProgressTimerState();
+    }
 
     debugLog("[BTN 1/5] Tap detected: action=" + action);
     if (action === "prev") springButtonRelease(prevButton);
@@ -3145,6 +3210,12 @@ function stopActiveSeek(reason) {
       debugLog("[SEEK-LP] Committed final timer-seek position " + formatTime(finalTargetSec) + " on " + reason);
     }
 
+    if (active && wasSeeking && reason !== "detach" && reason !== "card-hidden" && reason !== "home-disappear" && reason !== "screen-off") {
+      extendSeekPlayStateHold(UI.seekPlayHoldGraceSec);
+    } else {
+      clearSeekPlayStateHold();
+    }
+
     isSeeking = false;
     seekDirection = 0;
     seekMode = "none";
@@ -3196,6 +3267,7 @@ function handleButtonLongPress(dir, gesture) {
         return;
       }
 
+      beginSeekPlayStateHold();
       isSeeking = true;
       seekDirection = dir;
       seekMode = "pending";
@@ -3207,7 +3279,6 @@ function handleButtonLongPress(dir, gesture) {
 
       triggerLightHaptic();
       stopProgressTimer();
-      syncEqualizerState(false);
 
       if (mrHasGetSupportedCmds) {
         after(0.14, () => {
@@ -4597,7 +4668,7 @@ function applyMirroredAmplitudes(amps) {
 }
 
 function stepEqMirror() {
-  if (!active || !isWaveformAnimating || eqActiveMode !== "mirror" || !mediaState.isPlaying || !isHomeScreenVisible() || isScrubbing) {
+  if (!active || !isWaveformAnimating || eqActiveMode !== "mirror" || !effectiveDisplayIsPlaying() || !isHomeScreenVisible()) {
     stopEqMirrorTimer();
     return;
   }
@@ -4616,7 +4687,7 @@ function stepEqMirror() {
 }
 
 function stepEqFallbackTimer() {
-  if (!active || !isWaveformAnimating || eqActiveMode !== "timer" || !mediaState.hasTrack || !mediaState.isPlaying || !isHomeScreenVisible() || isScrubbing) {
+  if (!active || !isWaveformAnimating || eqActiveMode !== "timer" || !mediaState.hasTrack || !effectiveDisplayIsPlaying() || !isHomeScreenVisible()) {
     syncEqualizerState(false);
     return;
   }
@@ -5043,8 +5114,11 @@ function handleScrubGesture(gesture) {
     // Safety guard: never scrub or seek when Not Playing or duration <= 0
     if (!mediaState.hasTrack || !(mediaState.duration > 0)) {
       if (isScrubbing) {
+        clearSeekPlayStateHold();
         isScrubbing = false;
         setProgressBarExpanded(false, true);
+        renderMediaState(null);
+        syncProgressTimerState();
       }
       if (state === 1) {
         debugLog("[SEEK] Ignored scrub: no active track or duration=0");
@@ -5054,8 +5128,9 @@ function handleScrubGesture(gesture) {
 
     if (state === 1) { // UIGestureRecognizerStateBegan (fires immediately on touch-down)
       markUserInteractiveWake();
+      beginSeekPlayStateHold();
       isScrubbing = true;
-      syncEqualizerState(false); // 0% equalizer CPU while scrubbing
+      stopProgressTimer();
       const r = scrubRatioFromGesture(gesture);
       if (r !== null) scrubRatio = r;
       setProgressBarExpanded(true, true);
@@ -5072,20 +5147,22 @@ function handleScrubGesture(gesture) {
       const r = scrubRatioFromGesture(gesture);
       if (r !== null) scrubRatio = r;
       const targetSec = Math.min(mediaState.duration, Math.max(0, scrubRatio * mediaState.duration));
-      // Optimistically hold elapsed position before collapsing bar so there is zero snap-back flicker
+      // Optimistically hold elapsed position & preSeekIsPlaying before collapsing bar (zero snap-back/icon flicker)
       mediaState.elapsedBase = targetSec;
       mediaState.timestampSec = Date.now() / 1000;
       scrubHoldUntilMs = Date.now() + 1400;
       renderScrubPreview(scrubRatio);
+      extendSeekPlayStateHold(UI.seekPlayHoldGraceSec);
       isScrubbing = false;
       setProgressBarExpanded(false, true);
       seekToPlaybackPosition(targetSec);
       syncProgressTimerState();
     } else if (state === 4 || state === 5) { // Cancelled / Failed
       if (isScrubbing) {
+        clearSeekPlayStateHold();
         isScrubbing = false;
         setProgressBarExpanded(false, true);
-        renderProgressOnly();
+        renderMediaState(null);
         syncProgressTimerState();
       }
     }
@@ -5107,6 +5184,8 @@ function handleScrubTap(gesture) {
     mediaState.elapsedBase = targetSec;
     mediaState.timestampSec = Date.now() / 1000;
     scrubHoldUntilMs = Date.now() + 1400;
+    beginSeekPlayStateHold();
+    extendSeekPlayStateHold(UI.seekPlayHoldGraceSec);
     renderScrubPreview(r);
     seekToPlaybackPosition(targetSec);
   });
@@ -5149,14 +5228,29 @@ function setViewGeometrySafe(view, rect) {
   safeCall(view, "setCenter:", [rect[0] + rect[2] / 2, rect[1] + rect[3] / 2]);
 }
 
-// ---------------- HNPMarqueeLabel (Seamless CABasicAnimation Marquee + CAGradientLayer Edge Fade) ----------------
+// ---------------- HNPMarqueeLabel (Flicker-Free CAKeyframeAnimation + Fixed Edge-Fade Mask) ----------------
+function withDisabledCAActions(fn) {
+  const CAT = safeClass("CATransaction");
+  const hasCAT = !!(CAT && canCall(CAT, "begin") && canCall(CAT, "setDisableActions:") && canCall(CAT, "commit"));
+  if (hasCAT) {
+    safeCall(CAT, "begin");
+    safeCall(CAT, "setDisableActions:", true);
+  }
+  try {
+    return fn();
+  } finally {
+    if (hasCAT) safeCall(CAT, "commit");
+  }
+}
+
 function createMarqueeLabel(font, height, initialText) {
   const UIColor = safeClass("UIColor");
   const clearColor = UIColor ? safeCall(UIColor, "clearColor") : null;
-  const container = safeAllocInit("UIView", "initWithFrame:", [0, 0, 200, height]);
-  const track = safeAllocInit("UIView", "initWithFrame:", [0, 0, 200, height]);
-  const l1 = safeAllocInit("UILabel", "initWithFrame:", [0, 0, 200, height]);
-  const l2 = safeAllocInit("UILabel", "initWithFrame:", [0, 0, 200, height]);
+  const leftPad = Math.min(UI.marqueeLeftPad, Math.max(0, UI.artworkGap - 4));
+  const container = safeAllocInit("UIView", "initWithFrame:", [0, 0, 200 + leftPad, height]);
+  const track = safeAllocInit("UIView", "initWithFrame:", [0, 0, 200 + leftPad, height]);
+  const l1 = safeAllocInit("UILabel", "initWithFrame:", [leftPad, 0, 200, height]);
+  const l2 = safeAllocInit("UILabel", "initWithFrame:", [leftPad, 0, 200, height]);
   if (!container || !track || !l1 || !l2) return null;
 
   safeCall(container, "setClipsToBounds:", true);
@@ -5192,68 +5286,65 @@ function createMarqueeLabel(font, height, initialText) {
     label1: l1,
     label2: l2,
     maskLayer: null,
-    maskMode: "none",
+    maskActive: false,
     maskWidth: 0,
+    leftPad,
     text,
     height,
+    visibleWidth: 0,
     containerWidth: 0,
+    lastContainerRect: null,
     textWidth: 0,
+    distance: 0,
     isOverflowing: false,
-    isRunning: false,
-    animToken: 0,
-    timerStop: null
+    isRunning: false
   };
 }
 
-function stopMarqueeTimer(m) {
-  if (!m || !m.timerStop) return;
-  const fn = m.timerStop;
-  m.timerStop = null;
-  if (typeof fn === "function") safe("stopMarqueeTimer", () => fn());
-}
-
-function applyMarqueeFadeMask(m, mode) {
+// Single fixed gradient mask: [0..leftPad] fades 0->1, [leftPad..containerW-rightFade] is 100% opaque,
+// [containerW-rightFade..containerW] fades 1->0. Because resting label1 starts at x=leftPad,
+// leading text is 100% opaque at rest AND fades naturally on scroll without EVER toggling layer.mask!
+function syncMarqueeFixedMask(m, enabled) {
   if (!m || !m.container) return;
-  if (mode === m.maskMode && Math.abs(m.maskWidth - m.containerWidth) < 0.5) return;
+  const want = !!(enabled && m.containerWidth > 0);
+  if (want === m.maskActive && (!want || Math.abs(m.maskWidth - m.containerWidth) < 0.5)) return;
   safe("marqueeMask", () => {
     const cLayer = safeCall(m.container, "layer");
     if (!cLayer) return;
-    if (mode === "none" || !(m.containerWidth > 0)) {
-      safeCall(cLayer, "setMask:", null);
-      m.maskMode = "none";
-      m.maskWidth = m.containerWidth;
-      return;
-    }
-    const UIColor = safeClass("UIColor");
-    const CAGradient = safeClass("CAGradientLayer");
-    if (!UIColor || !CAGradient) return;
-    const solid = safeCall(UIColor, "whiteColor");
-    const clear = safeCall(UIColor, "clearColor");
-    const cgSolid = solid ? safeCall(solid, "CGColor") : null;
-    const cgClear = clear ? safeCall(clear, "CGColor") : null;
-    if (!cgSolid || !cgClear || typeof cgSolid === "number" || typeof cgClear === "number") return;
+    withDisabledCAActions(() => {
+      if (!want) {
+        safeCall(cLayer, "setMask:", null);
+        m.maskActive = false;
+        m.maskWidth = m.containerWidth;
+        return;
+      }
+      const UIColor = safeClass("UIColor");
+      const CAGradient = safeClass("CAGradientLayer");
+      if (!UIColor || !CAGradient) return;
+      const solid = safeCall(UIColor, "whiteColor");
+      const clear = safeCall(UIColor, "clearColor");
+      const cgSolid = solid ? safeCall(solid, "CGColor") : null;
+      const cgClear = clear ? safeCall(clear, "CGColor") : null;
+      if (!cgSolid || !cgClear || typeof cgSolid === "number" || typeof cgClear === "number") return;
 
-    if (!m.maskLayer) {
-      m.maskLayer = safeCall(CAGradient, "layer");
-      if (!m.maskLayer) return;
-      safeCall(m.maskLayer, "setStartPoint:", [0.0, 0.5]);
-      safeCall(m.maskLayer, "setEndPoint:", [1.0, 0.5]);
-    }
-    const fadeFrac = Math.min(0.22, Math.max(0.06, UI.marqueeFadeWidth / Math.max(1, m.containerWidth)));
-    const rightStop = Number((1.0 - fadeFrac).toFixed(4));
-    const leftStop = Number(fadeFrac.toFixed(4));
+      if (!m.maskLayer) {
+        m.maskLayer = safeCall(CAGradient, "layer");
+        if (!m.maskLayer) return;
+        safeCall(m.maskLayer, "setStartPoint:", [0.0, 0.5]);
+        safeCall(m.maskLayer, "setEndPoint:", [1.0, 0.5]);
+      }
+      const cW = Math.max(1, m.containerWidth);
+      const leftStop = Number(Math.min(0.20, Math.max(0.01, m.leftPad / cW)).toFixed(4));
+      const rightFade = Math.min(0.22, Math.max(0.05, UI.marqueeFadeWidth / cW));
+      const rightStop = Number(Math.max(leftStop + 0.05, 1.0 - rightFade).toFixed(4));
 
-    safeCall(m.maskLayer, "setFrame:", [0, 0, m.containerWidth, m.height]);
-    if (mode === "both") {
+      safeCall(m.maskLayer, "setFrame:", [0, 0, cW, m.height]);
       safeCall(m.maskLayer, "setColors:", [cgClear, cgSolid, cgSolid, cgClear]);
       safeCall(m.maskLayer, "setLocations:", [0.0, leftStop, rightStop, 1.0]);
-    } else {
-      safeCall(m.maskLayer, "setColors:", [cgSolid, cgSolid, cgClear]);
-      safeCall(m.maskLayer, "setLocations:", [0.0, rightStop, 1.0]);
-    }
-    safeCall(cLayer, "setMask:", m.maskLayer);
-    m.maskMode = mode;
-    m.maskWidth = m.containerWidth;
+      safeCall(cLayer, "setMask:", m.maskLayer);
+      m.maskActive = true;
+      m.maskWidth = m.containerWidth;
+    });
   });
 }
 
@@ -5276,150 +5367,142 @@ function measureMarqueeWidth(m) {
   }, 0);
 }
 
-function resetMarqueeTrack(m) {
-  if (!m || !m.track) return;
-  safe("marqueeResetTrack", () => {
-    const tLayer = safeCall(m.track, "layer");
-    if (tLayer && canCall(tLayer, "removeAnimationForKey:")) {
-      safeCall(tLayer, "removeAnimationForKey:", MARQUEE_ANIM_KEY);
-    }
-    safeCall(m.track, "setTransform:", [1, 0, 0, 1, 0, 0]);
-  });
-}
-
 function stopMarquee(m) {
-  if (!m) return;
-  m.animToken++;
-  m.isRunning = false;
-  stopMarqueeTimer(m);
-  resetMarqueeTrack(m);
-  applyMarqueeFadeMask(m, m.isOverflowing ? "right" : "none");
-}
-
-function runMarqueeCycle(m, token) {
-  if (!active || !m || !m.isRunning || !m.isOverflowing || token !== m.animToken || !isHomeScreenVisible()) {
-    if (m && token === m.animToken) stopMarquee(m);
-    return;
-  }
-  applyMarqueeFadeMask(m, "right");
-  stopMarqueeTimer(m);
-  m.timerStop = after(UI.marqueePauseDuration, () => {
-    m.timerStop = null;
-    if (!active || !m || !m.isRunning || !m.isOverflowing || token !== m.animToken || !isHomeScreenVisible()) {
-      if (m && token === m.animToken) stopMarquee(m);
+  if (!m || !m.track) return;
+  if (!m.isRunning) {
+    const tLayer = safeCall(m.track, "layer");
+    if (!tLayer || !canCall(tLayer, "animationForKey:") || !safeCall(tLayer, "animationForKey:", MARQUEE_ANIM_KEY)) {
       return;
     }
-    const labelW = Math.max(m.textWidth, Math.ceil(m.containerWidth) + 1);
-    const dist = labelW + UI.marqueeGap;
-    const scrollDur = Number(Math.max(0.8, dist / UI.marqueeSpeed).toFixed(3));
-    applyMarqueeFadeMask(m, "both");
-
-    let usedCA = false;
-    safe("marqueeCA", () => {
+  }
+  m.isRunning = false;
+  safe("marqueeStop", () => {
+    // Wrap removal + transform reset in CATransaction(disableActions=true) and NEVER touch layer.mask -> zero flicker!
+    withDisabledCAActions(() => {
       const tLayer = safeCall(m.track, "layer");
-      const CABasic = safeClass("CABasicAnimation");
-      if (!tLayer || !CABasic || !canCall(tLayer, "addAnimation:forKey:")) return;
-      const anim = safeCall(CABasic, "animationWithKeyPath:", "transform.translation.x");
-      if (!anim) return;
-      safeCall(anim, "setFromValue:", makeNSNumber(0));
-      safeCall(anim, "setToValue:", makeNSNumber(-dist));
-      safeCall(anim, "setDuration:", scrollDur);
-      safeCall(anim, "setRemovedOnCompletion:", false);
-      safeCall(anim, "setFillMode:", "forwards");
-      const CAMTF = safeClass("CAMediaTimingFunction");
-      if (CAMTF) {
-        const linear = safeCall(CAMTF, "functionWithName:", "linear");
-        if (linear) safeCall(anim, "setTimingFunction:", linear);
+      if (tLayer && canCall(tLayer, "removeAnimationForKey:")) {
+        safeCall(tLayer, "removeAnimationForKey:", MARQUEE_ANIM_KEY);
       }
-      const actualDur = canCall(anim, "duration") ? toSafeNumber(safeCall(anim, "duration"), NaN) : scrollDur;
-      if (!Number.isFinite(actualDur) || Math.abs(actualDur - scrollDur) > 0.15) return;
-      safeCall(tLayer, "removeAnimationForKey:", MARQUEE_ANIM_KEY);
-      safeCall(tLayer, "addAnimation:forKey:", anim, MARQUEE_ANIM_KEY);
-      usedCA = true;
-    });
-
-    if (!usedCA) {
-      safe("marqueeUIAnim", () => {
-        const UIV = safeClass("UIView");
-        if (UIV && canCall(UIV, "beginAnimations:context:") && canCall(UIV, "commitAnimations")) {
-          safeCall(UIV, "beginAnimations:context:", null, null);
-          safeCall(UIV, "setAnimationDuration:", scrollDur);
-          if (canCall(UIV, "setAnimationCurve:")) safeCall(UIV, "setAnimationCurve:", 3); // Linear
-          safeCall(m.track, "setTransform:", [1, 0, 0, 1, -dist, 0]);
-          safeCall(UIV, "commitAnimations");
-        }
-      });
-    }
-
-    // Wait +50ms past scrollDur so CABasicAnimation (fillMode=forwards) has 100% settled at -dist before resetting
-    m.timerStop = after(scrollDur + 0.05, () => {
-      m.timerStop = null;
-      if (!active || !m || !m.isRunning || !m.isOverflowing || token !== m.animToken || !isHomeScreenVisible()) {
-        if (m && token === m.animToken) stopMarquee(m);
-        return;
-      }
-      // Label2 just reached x=0 (pixel-identical to label1 at x=0): snap back seamlessly & pause 2.5s
-      resetMarqueeTrack(m);
-      runMarqueeCycle(m, token);
+      safeCall(m.track, "setTransform:", [1, 0, 0, 1, 0, 0]);
     });
   });
 }
 
 function startMarquee(m) {
-  if (!m || !m.isOverflowing || !active || !isHomeScreenVisible()) return;
+  if (!m || !m.track || !m.isOverflowing || !(m.distance > 0) || !active || !isHomeScreenVisible()) return;
   if (m.isRunning) return;
-  m.isRunning = true;
-  const token = ++m.animToken;
-  stopMarqueeTimer(m);
-  resetMarqueeTrack(m);
-  runMarqueeCycle(m, token);
+
+  safe("marqueeStart", () => {
+    const tLayer = safeCall(m.track, "layer");
+    const CAKeyframe = safeClass("CAKeyframeAnimation");
+    if (!tLayer || !CAKeyframe || !canCall(tLayer, "addAnimation:forKey:") || !canCall(CAKeyframe, "animationWithKeyPath:")) {
+      return;
+    }
+
+    const dist = m.distance; // exact integer: Math.ceil(textWidth) + UI.marqueeGap
+    const scrollDur = Math.max(0.8, dist / UI.marqueeSpeed);
+    const totalDur = Number((UI.marqueePauseDuration + scrollDur).toFixed(3));
+    const pauseRatio = Number((UI.marqueePauseDuration / totalDur).toFixed(4));
+
+    const anim = safeCall(CAKeyframe, "animationWithKeyPath:", "transform.translation.x");
+    if (!anim) return;
+
+    const nsVals = makeNSNumberArray([0, 0, -dist]);
+    const nsTimes = makeNSNumberArray([0.0, pauseRatio, 1.0]);
+    if (!nsVals || !nsTimes) return;
+
+    safeCall(anim, "setValues:", nsVals);
+    safeCall(anim, "setKeyTimes:", nsTimes);
+    safeCall(anim, "setDuration:", totalDur);
+    safeCall(anim, "setRepeatCount:", 1e9);
+    safeCall(anim, "setRemovedOnCompletion:", false);
+    safeCall(anim, "setCalculationMode:", "linear");
+
+    const CAMTF = safeClass("CAMediaTimingFunction");
+    if (CAMTF) {
+      const linear = safeCall(CAMTF, "functionWithName:", "linear");
+      if (linear && canCall(anim, "setTimingFunctions:")) {
+        safeCall(anim, "setTimingFunctions:", [linear, linear]);
+      } else if (linear) {
+        safeCall(anim, "setTimingFunction:", linear);
+      }
+    }
+
+    const actualDur = canCall(anim, "duration") ? toSafeNumber(safeCall(anim, "duration"), NaN) : totalDur;
+    if (!Number.isFinite(actualDur) || Math.abs(actualDur - totalDur) > 0.15) return;
+
+    withDisabledCAActions(() => {
+      safeCall(m.track, "setTransform:", [1, 0, 0, 1, 0, 0]);
+      safeCall(tLayer, "removeAnimationForKey:", MARQUEE_ANIM_KEY);
+      safeCall(tLayer, "addAnimation:forKey:", anim, MARQUEE_ANIM_KEY);
+    });
+    m.isRunning = true;
+  });
 }
 
 function updateMarqueeLayout(m, forceRestart) {
   if (!m || !m.container) return;
   safe("marqueeLayout", () => {
     stopMarquee(m);
-    m.textWidth = measureMarqueeWidth(m);
-    m.isOverflowing = !!(m.text && m.containerWidth > 0 && m.textWidth > m.containerWidth + 0.5);
+    const measured = measureMarqueeWidth(m);
+    m.textWidth = measured;
+    m.isOverflowing = !!(m.text && m.visibleWidth > 0 && measured > m.visibleWidth + 0.5);
 
-    if (!m.isOverflowing) {
-      const w = Math.max(0, m.containerWidth);
-      safeCall(m.label1, "setLineBreakMode:", 4);
-      safeCall(m.label1, "setFrame:", [0, 0, w, m.height]);
-      safeCall(m.label2, "setHidden:", true);
-      safeCall(m.track, "setFrame:", [0, 0, w, m.height]);
-      applyMarqueeFadeMask(m, "none");
-    } else {
-      const labelW = Math.max(m.textWidth, Math.ceil(m.containerWidth) + 1);
-      const dist = labelW + UI.marqueeGap;
-      safeCall(m.label1, "setLineBreakMode:", 2); // Clip (no truncation ellipsis)
-      safeCall(m.label2, "setLineBreakMode:", 2);
-      safeCall(m.label1, "setFrame:", [0, 0, labelW, m.height]);
-      safeCall(m.label2, "setFrame:", [dist, 0, labelW, m.height]);
-      safeCall(m.label2, "setHidden:", false);
-      safeCall(m.track, "setFrame:", [0, 0, dist + labelW, m.height]);
-      applyMarqueeFadeMask(m, "right");
-      if (forceRestart && isHomeScreenVisible()) {
-        startMarquee(m);
+    withDisabledCAActions(() => {
+      const lp = m.leftPad;
+      if (!m.isOverflowing) {
+        const w = Math.max(0, m.visibleWidth);
+        m.distance = 0;
+        safeCall(m.label1, "setLineBreakMode:", 4);
+        safeCall(m.label1, "setFrame:", [lp, 0, w, m.height]);
+        safeCall(m.label2, "setHidden:", true);
+        safeCall(m.track, "setFrame:", [0, 0, m.containerWidth, m.height]);
+      } else {
+        // Exact integer pixel alignment so x=-distance matches x=0 with zero 1-frame jump
+        const labelW = Math.ceil(Math.max(measured, m.visibleWidth + 1));
+        const dist = labelW + UI.marqueeGap;
+        m.distance = dist;
+        safeCall(m.label1, "setLineBreakMode:", 2); // Clip (no ellipsis)
+        safeCall(m.label2, "setLineBreakMode:", 2);
+        safeCall(m.label1, "setFrame:", [lp, 0, labelW, m.height]);
+        safeCall(m.label2, "setFrame:", [lp + dist, 0, labelW, m.height]);
+        safeCall(m.label2, "setHidden:", false);
+        safeCall(m.track, "setFrame:", [0, 0, lp + dist + labelW, m.height]);
       }
+    });
+
+    syncMarqueeFixedMask(m, m.isOverflowing);
+    if (m.isOverflowing && forceRestart && isHomeScreenVisible()) {
+      startMarquee(m);
     }
   });
 }
 
 function layoutMarqueeFrame(m, rect) {
   if (!m || !m.container) return;
-  safeCall(m.container, "setFrame:", rect);
-  const newW = rect[2];
-  const widthChanged = Math.abs(newW - m.containerWidth) > 0.5;
-  m.containerWidth = newW;
-  if (widthChanged) {
-    updateMarqueeLayout(m, true);
+  const lp = m.leftPad;
+  const visW = Math.max(0, rect[2]);
+  const cRect = [rect[0] - lp, rect[1], visW + lp, rect[3]];
+  const rectChanged = !sameRect(cRect, m.lastContainerRect);
+  const widthChanged = Math.abs(visW - m.visibleWidth) > 0.5;
+
+  if (rectChanged) {
+    withDisabledCAActions(() => {
+      safeCall(m.container, "setFrame:", cRect);
+    });
+    m.lastContainerRect = cRect;
   }
+  if (!widthChanged) return;
+
+  m.visibleWidth = visW;
+  m.containerWidth = visW + lp;
+  updateMarqueeLayout(m, true);
 }
 
 function setMarqueeText(m, text) {
   if (!m || !m.label1 || !m.label2) return;
   const next = text || "";
+  // Strict same-text guard: never reset labels, layout, mask, or running animation when text is unchanged
   if (next === m.text) return;
   m.text = next;
   safeCall(m.label1, "setText:", next);
@@ -5588,11 +5671,12 @@ function applyThemeColors(choice) {
   applyWaveformBarColor(choice);
 
   applyTransportButtonAppearance(prevButton, "backward.fill", UI.sideIconSize, "⏮", choice);
+  const displayPlaying = effectiveDisplayIsPlaying();
   applyTransportButtonAppearance(
     toggleButton,
-    mediaState.isPlaying ? "pause.fill" : "play.fill",
+    displayPlaying ? "pause.fill" : "play.fill",
     UI.playPauseIconSize,
-    mediaState.isPlaying ? "⏸" : "▶",
+    displayPlaying ? "⏸" : "▶",
     choice
   );
   applyTransportButtonAppearance(nextButton, "forward.fill", UI.sideIconSize, "⏭", choice);
@@ -5961,13 +6045,14 @@ function renderMediaState(artData) {
       lastRenderedArtist = artistText;
     }
 
-    if (lastRenderedPlaying !== mediaState.isPlaying) {
-      lastRenderedPlaying = mediaState.isPlaying;
+    const displayPlaying = effectiveDisplayIsPlaying();
+    if (lastRenderedPlaying !== displayPlaying) {
+      lastRenderedPlaying = displayPlaying;
       applyTransportButtonAppearance(
         toggleButton,
-        mediaState.isPlaying ? "pause.fill" : "play.fill",
+        displayPlaying ? "pause.fill" : "play.fill",
         UI.playPauseIconSize,
-        mediaState.isPlaying ? "⏸" : "▶",
+        displayPlaying ? "⏸" : "▶",
         currentBlurChoice
       );
     }
@@ -6132,6 +6217,7 @@ function detach(reason) {
     isScrubbing = false;
     scrubRatio = 0;
     scrubHoldUntilMs = 0;
+    clearSeekPlayStateHold();
     isSeeking = false;
     seekDirection = 0;
     seekMode = "none";
