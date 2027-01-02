@@ -31,9 +31,9 @@ GitHub（`kzlOOO/jinsb-nowplaying`）へ push 後、jinsb の **Sources** タブ
 python3 scripts/build_source.py
 ```
 
-## Step 1 動作確認（Log タブ）
+## 動作確認（Log タブ）
 
 Inject 後、jinsb の **Log** タブに以下のように出力されます：
 
-- 成功時: `[JS com.kzlooo.homenowplaying] View add SUCCESS (start): parent=SBRootFolderView (matched=SBRootFolderView) cardFrame=[...] parentBounds=[...]`
+- 成功時: `[JS com.kzlooo.homenowplaying] HomeNowPlaying v1.2.1 ready [resident] | material=UIGlassEffect | hooks=... | ...`
 - 失敗時: `[JS com.kzlooo.homenowplaying] View add FAILED (...): ...`

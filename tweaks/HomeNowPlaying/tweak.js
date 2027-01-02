@@ -1,18 +1,18 @@
-// HomeNowPlaying (v1.2.0) for jinsb
+// HomeNowPlaying (v1.2.1) for jinsb
 // Target: iPhone 17 Pro / iOS 27.2.1 (SpringBoard Home Screen icon pages dock area)
 // Native iOS 27 Liquid Glass Now Playing card:
-//   - Attached directly to SBRootFolderView for guaranteed button & scrub bar hit-testing
-//   - Minimal single-source hooks (SBRootFolderView 4 scroll hooks + verified live properties only; zero hook conflicts)
-//   - Flicker-free bottom-edge slide (transform.translationY, alpha=1.0 always) + predictive Page 1 lock
+//   - Attached directly to SBRootFolderView for guaranteed button & scrub bar hit-testing across all icon pages
+//   - Minimal single-source hooks (SBRootFolderView scroll hooks + verified live properties only; zero hook conflicts)
+//   - Flicker-free bottom-edge slide (transform.translationY, alpha=1.0 always) + predictive icon-page landing lock
 //   - Pure UIGlassEffect (zero duplicate custom rim/shadow) with MTMaterialView / UIBlurEffect fallbacks
 //   - Expressive 6-bar equalizer: read-only Dynamic Island MRUWaveformView mirroring + asymmetric attack/release
 //     band-profiled CAKeyframeAnimation (2.4-3.3s seamless phrases, Calm/Balanced/Dynamic presets) + artwork accent color
-//   - Multi-tier track skip (SBMediaController / MediaRemote / MPMusicPlayerController) + interactive seek bar
+//   - Unified transport controls, artwork tap-to-open app, long-press rewind/fast-forward, interactive seek bar, and jiggle-mode guard
 //   - Battery-optimized event-driven media sync (zero periodic MediaRemote polling; complete sleep off-screen/in-app/locked)
 //   - Production logging (1-line startup summary + errors only by default; optional Debug Logging switch)
 // Compatible with both resident mode (resident.js) and bridge mode (Script.m).
 
-const VERSION = "1.2.0";
+const VERSION = "1.2.1";
 const TAG = 0x484E50;          // "HNP" (4738640)
 const BTN_PREV_TAG = 0x484E51;
 const BTN_TOGGLE_TAG = 0x484E52;
@@ -38,7 +38,6 @@ const UI = {
   maxCornerRadius: 40,
 
   // Ultra-clear Liquid Glass depth, subtle ambient glow, 0.5pt glass rim & soft card shadow
-  darkScrimAlpha: 0.0,         // zero muddy dark overlay on clear glass & ultra-thin blur
   darkThinScrimAlpha: 0.04,    // barely perceptible tint only when user explicitly selects "Dark Thin"
   ambientArtworkAlpha: 0.09,   // delicate 8..12% album color harmony without darkening wallpaper
   ambientThumbPx: 24,          // tiny blurred-on-upscale thumbnail (zero CPU filter cost)
@@ -225,9 +224,9 @@ const MR_OPT_PLAYBACK_POSITION = "kMRMediaRemoteOptionPlaybackPosition";
 
 let active = true;
 let rootFolderView = null;   // SBRootFolderView (Home Screen root container)
-let homeScrollView = null;   // SBIconScrollView (read-only reference for Page 1 offset checks)
+let homeScrollView = null;   // SBIconScrollView (read-only reference for icon-page offset checks)
 let parentView = null;       // direct superview of cardView (SBRootFolderView)
-let page1X = 0;              // Page 1 horizontal origin inside homeScrollView
+let page1X = 0;              // First icon page horizontal origin inside homeScrollView
 let cardView = null;         // outer shadow host (clipsToBounds = false)
 let glassBody = null;        // inner clipped continuous-curve glass surface
 let ambientArtView = null;   // diffused artwork color bleed behind glass
@@ -279,7 +278,6 @@ let scrubHoldUntilMs = 0;
 let isSeeking = false;
 let seekDirection = 0;         // -1 = rewind, +1 = fast-forward, 0 = idle
 let seekMode = "none";         // "none" | "pending" | "native" | "timer"
-let seekNativeVia = "";        // "SBMediaController" | "MediaRemote" | ""
 let seekStartMs = 0;
 let seekLastTickMs = 0;
 let seekLastDispatchMs = 0;
@@ -301,7 +299,7 @@ let lastTrackWidth = 0;
 let isCardVisible = true;
 let isPageHidden = false;
 let isIdleHidden = false;
-let lastPageHiddenReason = "home-page1";
+let lastPageHiddenReason = "home-icon-page";
 let lastPageHookMs = 0;
 let isHomeDragging = false;
 let isBoundaryDragHidden = false;
@@ -363,7 +361,6 @@ let progressTimerStop = null;
 let heartbeatTimerStop = null;
 let refreshDebouncePending = false;
 let lastTrackEndSyncKey = "";
-let heartbeatCounter = 0;
 
 // Cached media state
 const mediaState = {
@@ -614,7 +611,7 @@ function makeNSNumber(val) {
   return val;
 }
 
-// ---------------- Page 1 & overlay visibility detection ----------------
+// ---------------- Icon page range & overlay visibility detection ----------------
 function getIconController() {
   const IC = safeClass("SBIconController");
   if (!IC) return null;
@@ -643,33 +640,6 @@ function getRootFolderController() {
     if (vc && isKindOf(vc, "SBRootFolderController")) return vc;
   }
   return null;
-}
-
-function isViewOnScreen(v) {
-  if (!v) return false;
-  return safe("isViewOnScreen", () => {
-    const win = isKindOf(v, "UIWindow") ? v : safeCall(v, "window");
-    if (!win) return false;
-    if (safeCall(v, "isHidden") || safeCall(win, "isHidden")) return false;
-    const va = safeCall(v, "alpha");
-    if (typeof va === "number" && va <= 0.02) return false;
-    const wa = safeCall(win, "alpha");
-    if (typeof wa === "number" && wa <= 0.02) return false;
-    const b = safeCall(v, "bounds");
-    if (!isValidRect(b) || b[2] < 20 || b[3] < 20) return false;
-    const wb = safeCall(win, "bounds");
-    if (isValidRect(wb) && canCall(v, "convertRect:toView:")) {
-      const r = safeCall(v, "convertRect:toView:", b, win);
-      if (isValidRect(r)) {
-        const right = r[0] + r[2];
-        const bottom = r[1] + r[3];
-        if (right <= 12 || r[0] >= wb[2] - 12 || bottom <= 12 || r[1] >= wb[3] - 12) {
-          return false;
-        }
-      }
-    }
-    return true;
-  }, false);
 }
 
 function probeVisibilityAPIsOnce() {
@@ -846,7 +816,7 @@ function getIconPageRange(rfv, sv) {
 // Returns { visible: boolean, reason: string } using ONLY verified native SpringBoard properties:
 //   - Visible across ALL normal icon pages (firstIconPageIndex .. lastIconPageIndex) with zero swipe flicker
 //   - Hidden on Today View (leading), App Library (trailing), open Folders, and Spotlight
-function evaluateHomePage1State() {
+function evaluateHomeIconPageState() {
   return safe("evalIconPages", () => {
     // 0. Hide during horizontal drag ONLY when crossing into Today View or App Library (never between icon pages!)
     if (isBoundaryDragHidden) {
@@ -1028,7 +998,7 @@ function applyCardVisibility(trigger, reason, animated) {
 
     const effReason = isPageHidden
       ? (lastPageHiddenReason || reason || "page-hidden")
-      : (isIdleHidden ? "autoHide:paused" : (reason || "home-page1"));
+      : (isIdleHidden ? "autoHide:paused" : (reason || "home-icon-page"));
     debugLog("Visibility -> " + (shouldShow ? "VISIBLE" : "HIDDEN") +
       " [reason=" + effReason + ", trigger=" + trigger + "]");
 
@@ -1074,7 +1044,7 @@ function applyCardPageVisibility(trigger, animated) {
       lastPageHookMs = now;
     }
 
-    const pageState = evaluateHomePage1State();
+    const pageState = evaluateHomeIconPageState();
     isPageHidden = !pageState.visible;
     lastPageHiddenReason = pageState.reason;
     applyCardVisibility(trigger, pageState.reason, animated);
@@ -1402,7 +1372,6 @@ function runHeartbeatTick() {
     syncEqualizerState(false);
     return;
   }
-  heartbeatCounter++;
 
   // If detached while on Home Screen, try reattaching
   if (!cardView || !parentView) {
@@ -2705,7 +2674,6 @@ function startTimerSeek(dir, seq, reason) {
   if (seekMode === "timer") return;
   stopNativeSeekSyncTimer();
   seekMode = "timer";
-  seekNativeVia = "";
   seekCurrentSec = computeLiveElapsed();
   seekLastTickMs = Date.now();
   seekLastDispatchMs = 0;
@@ -2745,8 +2713,8 @@ function startNativeSeek(dir, seq) {
   if (!res.ok) return false;
 
   seekMode = "native";
-  seekNativeVia = res.winner || "MediaRemote";
-  const msg = "[SEEK-LP] dir=" + dirLabel + " mode=HNPSeekModeNativeCommand (cmd=" + beginCmd + ", via=" + seekNativeVia + ", sync=" + UI.seekNativeSyncInterval + "s)";
+  const via = res.winner || "MediaRemote";
+  const msg = "[SEEK-LP] dir=" + dirLabel + " mode=HNPSeekModeNativeCommand (cmd=" + beginCmd + ", via=" + via + ", sync=" + UI.seekNativeSyncInterval + "s)";
   debugLog(msg);
   safeNSLog(msg);
 
@@ -2786,7 +2754,6 @@ function stopActiveSeek(reason) {
     isSeeking = false;
     seekDirection = 0;
     seekMode = "none";
-    seekNativeVia = "";
     seekStartMs = 0;
     seekLastTickMs = 0;
     seekLastDispatchMs = 0;
@@ -2838,7 +2805,6 @@ function handleButtonLongPress(dir, gesture) {
       isSeeking = true;
       seekDirection = dir;
       seekMode = "pending";
-      seekNativeVia = "";
       seekStartMs = Date.now();
       seekLastTickMs = seekStartMs;
       seekLastDispatchMs = 0;
@@ -4595,7 +4561,7 @@ function computeRootCardRect(rootView) {
 }
 
 // Always attach directly to SBRootFolderView (proven reliable hit-testing for transport buttons),
-// while holding a read-only reference to SBIconScrollView for Page 1 scroll-offset checks.
+// while holding a read-only reference to SBIconScrollView for icon-page scroll-offset checks.
 function resolveAttachmentTarget(rootFound) {
   const rfv = rootFound.view;
   const rootCardRect = computeRootCardRect(rfv);
@@ -5488,7 +5454,6 @@ function detach(reason) {
     isSeeking = false;
     seekDirection = 0;
     seekMode = "none";
-    seekNativeVia = "";
     seekStartMs = 0;
     seekLastTickMs = 0;
     seekLastDispatchMs = 0;
@@ -5511,13 +5476,15 @@ function detach(reason) {
     lastRenderedFillWidth = -1;
     refreshDebouncePending = false;
     mrInFlight = false;
+    mrLastRequestMs = 0;
     mrClientInFlight = false;
+    mrClientLastMs = 0;
     mrClientPendingCb = null;
     mrCmdsInFlight = false;
+    mrCmdsLastMs = 0;
     mrSupportedCmdsPendingCb = null;
     appLaunchSeq++;
     lastTrackEndSyncKey = "";
-    heartbeatCounter = 0;
     homeScreenActive = true;
     displayOff = false;
     screenCheckToken++;
@@ -5525,7 +5492,7 @@ function detach(reason) {
     isCardVisible = true;
     isPageHidden = false;
     isIdleHidden = false;
-    lastPageHiddenReason = "home-page1";
+    lastPageHiddenReason = "home-icon-page";
     lastPageHookMs = 0;
     isHomeDragging = false;
     isBoundaryDragHidden = false;
