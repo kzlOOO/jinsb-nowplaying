@@ -1,4 +1,4 @@
-// HomeNowPlaying (v1.1.1) for jinsb
+// HomeNowPlaying (v1.1.2) for jinsb
 // Target: iPhone 17 Pro / iOS 27.2.1 (SpringBoard Home Screen Page 1 dock area)
 // Native iOS 27 Liquid Glass Now Playing card:
 //   - Attached directly to SBRootFolderView for guaranteed button & scrub bar hit-testing
@@ -12,7 +12,7 @@
 //   - Production logging (1-line startup summary + errors only by default; optional Debug Logging switch)
 // Compatible with both resident mode (resident.js) and bridge mode (Script.m).
 
-const VERSION = "1.1.1";
+const VERSION = "1.1.2";
 const TAG = 0x484E50;          // "HNP" (4738640)
 const BTN_PREV_TAG = 0x484E51;
 const BTN_TOGGLE_TAG = 0x484E52;
@@ -177,10 +177,12 @@ const UI = {
   artworkTapScale: 0.92,       // subtle shrink pulse when tapping artwork to open Now Playing app
   artworkTapDownDuration: 0.08,
   seekLongPressDuration: 0.35, // prev/next long-press threshold for rewind/fast-forward
-  seekTimerInterval: 0.25,     // fallback timer seek tick interval (sec)
-  seekStepNormal: 3,           // fallback seek step during first 2s (sec)
-  seekStepFast: 6,             // accelerated fallback seek step after 2s hold (sec)
-  seekAccelDelayMs: 2000,      // hold duration before accelerating 3s -> 6s
+  seekNativeSyncInterval: 0.20,// native seek MRMediaRemoteGetNowPlayingInfo UI sync interval (sec)
+  seekUiPreviewInterval: 0.12, // smooth timer-fallback local UI preview interval (0.10..0.15s)
+  seekDispatchIntervalMs: 450, // throttled elapsed-time send interval during timer fallback (0.4..0.5s)
+  seekRateNormal: 12.0,        // timer-fallback speed during first 2s (3s per 0.25s = 12s/s)
+  seekRateFast: 24.0,          // accelerated timer-fallback speed after 2s hold (6s per 0.25s = 24s/s)
+  seekAccelDelayMs: 2000,      // hold duration before accelerating 3s -> 6s equivalent speed
   jiggleBlockDuration: 0.25,   // custom card-root long-press duration to block Home Screen jiggle mode
   jiggleBlockMovement: 10.0,   // allowable movement (pt) before cancelling jiggle-block recognizer
 
@@ -277,10 +279,14 @@ let scrubRatio = 0;
 let scrubHoldUntilMs = 0;
 let isSeeking = false;
 let seekDirection = 0;         // -1 = rewind, +1 = fast-forward, 0 = idle
-let seekMode = "none";         // "none" | "pending" | "standard" | "timer"
+let seekMode = "none";         // "none" | "pending" | "native" | "timer"
+let seekNativeVia = "";        // "SBMediaController" | "MediaRemote" | ""
 let seekStartMs = 0;
+let seekLastTickMs = 0;
+let seekLastDispatchMs = 0;
 let seekCurrentSec = 0;
 let seekTimerStop = null;
+let seekNativeSyncStop = null;
 let seekToken = 0;
 let seekSuppressTapUntilMs = 0;
 let prevButton = null;
@@ -1380,6 +1386,10 @@ function initMediaRemoteBridge() {
             if (!active) return undefined;
             safe("mrCallback", () => {
               const info = (rawInfo && typeof tools.wrap === "function") ? tools.wrap(rawInfo) : rawInfo;
+              if (mode === "seek-sync") {
+                applyNativeSeekSyncInfo(info);
+                return;
+              }
               if (mode === "supplement" && !infoHasAnyData(info)) return;
               const apiLabel = mode === "supplement" ? "SBMediaController+MediaRemote" : "MediaRemote";
               applyMediaInfo(info, apiLabel, null);
@@ -1471,7 +1481,8 @@ function infoHasAnyData(info) {
 function requestMediaRemoteInfo(mode) {
   if (!mrHasGetInfo || !mrTools || !mrMainQueue || !mrCallbackBlock || !mrCallbackBlock.p) return false;
   const now = Date.now();
-  if (mrInFlight && (now - mrLastRequestMs) < 3000) return true;
+  const minGap = mode === "seek-end-sync" ? 0 : (mode === "seek-sync" ? 150 : 3000);
+  if (minGap > 0 && mrInFlight && (now - mrLastRequestMs) < minGap) return true;
   mrInFlight = true;
   mrLastRequestMs = now;
   mrRequestMode = mode || "fallback";
@@ -1486,7 +1497,8 @@ function computeLiveElapsed() {
   if (!mediaState.hasTrack) return 0;
   let elapsed = mediaState.elapsedBase;
   if (mediaState.isPlaying && mediaState.timestampSec > 0) {
-    const rate = mediaState.playbackRate > 0 ? mediaState.playbackRate : 1;
+    const rate = (Number.isFinite(mediaState.playbackRate) && Math.abs(mediaState.playbackRate) > 0.001)
+      ? mediaState.playbackRate : 1;
     const delta = Math.max(0, Date.now() / 1000 - mediaState.timestampSec);
     elapsed = mediaState.elapsedBase + delta * rate;
   }
@@ -1642,6 +1654,8 @@ function refreshMedia(reason, allowFallbackMR) {
 
 function scheduleMediaRefresh(delaySec, reason, passiveNotification) {
   if (!active) return;
+  // Pause passive notification refreshes while actively seeking so old timestamps never push back seek position
+  if (passiveNotification && isSeeking) return;
   if (passiveNotification && isSleepingForMedia()) {
     // True sleep while locked/off-screen/in-app: skip UIImage decode, accent extraction & MediaRemote IPC
     mediaDirtyWhileSleeping = true;
@@ -1763,6 +1777,8 @@ function probeMediaControlSelectorsOnce() {
       "_sendMediaCommand:",
       "playForEventSource:",
       "pauseForEventSource:",
+      "beginSeek:",
+      "endSeek:",
       "changeTrack:eventSource:",
       "nowPlayingApplication",
       "hasTrack",
@@ -2120,24 +2136,38 @@ function releaseArtworkTransform() {
   });
 }
 
-function openBundleIdViaWorkspaceOrApp(bundleId) {
+function resetJiggleBlockGesture() {
+  if (!jiggleBlockGesture) return;
+  safe("resetJiggleBlock", () => {
+    safeCall(jiggleBlockGesture, "setEnabled:", false);
+    safeCall(jiggleBlockGesture, "setEnabled:", true);
+  });
+}
+
+function launchSingleBundleId(bundleId) {
   if (!bundleId) return false;
-  return safe("launchFallback:" + bundleId, () => {
-    const LSW = safeClass("LSApplicationWorkspace");
-    if (LSW && canCall(LSW, "defaultWorkspace")) {
-      const ws = safeCall(LSW, "defaultWorkspace");
-      if (ws && canCall(ws, "openApplicationWithBundleID:")) {
-        const ok = !!safeCall(ws, "openApplicationWithBundleID:", bundleId);
-        debugLog("[APP] LSApplicationWorkspace.openApplicationWithBundleID:(" + bundleId + ") -> " + ok);
-        if (ok) return true;
-      }
-    }
+  return safe("launchApp:" + bundleId, () => {
+    // Explicitly reset our card long-press blocker before handing off to an app so SpringBoard gesture state stays clean
+    resetJiggleBlockGesture();
+
+    // Priority 1: [[UIApplication sharedApplication] launchApplicationWithIdentifier:bundleID suspended:NO]
     const UIApp = safeClass("UIApplication");
     if (UIApp && canCall(UIApp, "sharedApplication")) {
       const app = safeCall(UIApp, "sharedApplication");
       if (app && canCall(app, "launchApplicationWithIdentifier:suspended:")) {
         const ok = !!safeCall(app, "launchApplicationWithIdentifier:suspended:", bundleId, false);
         debugLog("[APP] UIApplication.launchApplicationWithIdentifier:(" + bundleId + ") -> " + ok);
+        if (ok) return true;
+      }
+    }
+
+    // Priority 2: [[LSApplicationWorkspace defaultWorkspace] openApplicationWithBundleID:bundleID]
+    const LSW = safeClass("LSApplicationWorkspace");
+    if (LSW && canCall(LSW, "defaultWorkspace")) {
+      const ws = safeCall(LSW, "defaultWorkspace");
+      if (ws && canCall(ws, "openApplicationWithBundleID:")) {
+        const ok = !!safeCall(ws, "openApplicationWithBundleID:", bundleId);
+        debugLog("[APP] LSApplicationWorkspace.openApplicationWithBundleID:(" + bundleId + ") -> " + ok);
         if (ok) return true;
       }
     }
@@ -2149,7 +2179,7 @@ function isInstalledApplicationBundleId(bundleId) {
   if (!bundleId) return false;
   return safe("checkAppInstalled", () => {
     const Proxy = safeClass("LSApplicationProxy");
-    if (!Proxy || !canCall(Proxy, "applicationProxyForIdentifier:")) return true; // cannot check -> assume launchable
+    if (!Proxy || !canCall(Proxy, "applicationProxyForIdentifier:")) return true;
     const proxy = safeCall(Proxy, "applicationProxyForIdentifier:", bundleId);
     if (!proxy) return false;
     if (canCall(proxy, "appState")) {
@@ -2173,42 +2203,15 @@ function launchBundleIdCandidates(candidates, index, seq, onAllFailed) {
     return;
   }
 
-  // If this candidate is not an installed app (e.g. background extension/daemon) and another candidate or fallback exists, skip ahead
   if (!isInstalledApplicationBundleId(bid) && (index + 1 < candidates.length || typeof onAllFailed === "function")) {
     debugLog("[APP] Skipping non-installed bundleId: " + bid);
     launchBundleIdCandidates(candidates, index + 1, seq, onAllFailed);
     return;
   }
 
-  safe("launchApp:" + bid, () => {
-    const FBS = safeClass("FBSOpenApplicationService");
-    const svc = (FBS && canCall(FBS, "serviceWithDefaultShellEndpoint"))
-      ? safeCall(FBS, "serviceWithDefaultShellEndpoint")
-      : null;
-
-    if (svc && canCall(svc, "openApplication:withOptions:completion:")) {
-      // Pass nil completion: FBSOpenApplicationService invokes its completion on a background XPC queue,
-      // which must never re-enter resident.js's main-thread JSContext. Verify foregrounding safely on main thread instead.
-      safeCall(svc, "openApplication:withOptions:completion:", bid, null, null);
-      debugLog("[APP] Dispatched FBSOpenApplicationService for " + bid);
-
-      after(0.45, () => {
-        if (!active || seq !== appLaunchSeq) return;
-        // If an app is now frontmost or Home Screen disappeared, launch succeeded
-        if (!homeScreenActive || isFrontMostAppActive() || !isScreenOnAndUnlocked()) return;
-        debugLog("[APP] FBSOpenApplicationService did not foreground " + bid + "; falling back");
-        if (!openBundleIdViaWorkspaceOrApp(bid)) {
-          launchBundleIdCandidates(candidates, index + 1, seq, onAllFailed);
-        }
-      });
-      return;
-    }
-
-    // Fallback: LSApplicationWorkspace -> UIApplication -> next candidate (e.g. parent bundle ID)
-    if (!openBundleIdViaWorkspaceOrApp(bid)) {
-      launchBundleIdCandidates(candidates, index + 1, seq, onAllFailed);
-    }
-  });
+  if (!launchSingleBundleId(bid)) {
+    launchBundleIdCandidates(candidates, index + 1, seq, onAllFailed);
+  }
 }
 
 function extractMRClientBundleIds(rawClient) {
@@ -2336,18 +2339,103 @@ function handleArtworkTap(sender) {
       });
     };
 
-    if (sbBundleId) {
-      debugLog("[APP] Launching Now Playing app via SBMediaController: " + sbBundleId);
-      launchBundleIdCandidates([sbBundleId], 0, launchSeq, () => fallbackViaMediaRemote(sbBundleId));
-      return;
-    }
-
-    // Priority 2: Fallback to MediaRemote MRMediaRemoteGetNowPlayingClient
-    fallbackViaMediaRemote("");
+    // Defer app launch by 0.05s so UIKit touch handling finishes completely before SpringBoard transitions apps
+    after(0.05, () => {
+      if (!active || launchSeq !== appLaunchSeq) return;
+      if (sbBundleId) {
+        debugLog("[APP] Launching Now Playing app via SBMediaController: " + sbBundleId);
+        launchBundleIdCandidates([sbBundleId], 0, launchSeq, () => fallbackViaMediaRemote(sbBundleId));
+      } else {
+        fallbackViaMediaRemote("");
+      }
+    });
   });
 }
 
 // ---------------- Long-Press Rewind / Fast-Forward Seek ----------------
+function onLocalElapsedTimePreview(previewSec) {
+  if (!cardView || !Number.isFinite(previewSec)) return;
+  safe("seekPreviewUI", () => {
+    const hasDur = mediaState.hasTrack && mediaState.duration > 0;
+    const clamped = hasDur
+      ? Math.min(mediaState.duration, Math.max(0, previewSec))
+      : Math.max(0, previewSec);
+
+    mediaState.elapsedBase = clamped;
+    mediaState.timestampSec = Date.now() / 1000;
+
+    const remaining = hasDur ? Math.max(0, Math.round(mediaState.duration) - Math.floor(clamped)) : -1;
+    const eText = formatTime(clamped);
+    const rText = hasDur ? ("-" + formatTime(remaining)) : "--:--";
+
+    if (elapsedLabel && eText !== lastRenderedElapsedText) {
+      safeCall(elapsedLabel, "setText:", eText);
+      lastRenderedElapsedText = eText;
+    }
+    if (remainingLabel && rText !== lastRenderedRemainingText) {
+      safeCall(remainingLabel, "setText:", rText);
+      lastRenderedRemainingText = rText;
+    }
+    if (progressFill && lastTrackWidth > 0) {
+      const ratio = hasDur ? Math.min(1, Math.max(0, clamped / mediaState.duration)) : 0;
+      const fillW = Math.round(lastTrackWidth * ratio);
+      if (fillW !== lastRenderedFillWidth) {
+        safeCall(progressFill, "setFrame:", [0, 0, fillW, UI.progressHeight]);
+        lastRenderedFillWidth = fillW;
+      }
+    }
+  });
+}
+
+function applyNativeSeekSyncInfo(info) {
+  if (!active || !isSeeking || seekMode !== "native" || !info) return;
+  safe("nativeSeekSync", () => {
+    const dur = Math.max(0, toSafeNumber(dictGet(info, MR_DURATION), mediaState.duration));
+    const elapsedRaw = toSafeNumber(dictGet(info, MR_ELAPSED), NaN);
+    const tsSec = toTimestampSec(dictGet(info, MR_TIMESTAMP));
+    const rateRaw = toSafeNumber(dictGet(info, MR_RATE), NaN);
+    if (!Number.isFinite(elapsedRaw)) return;
+
+    if (dur > 0) mediaState.duration = dur;
+    const rate = Number.isFinite(rateRaw) ? rateRaw : 0;
+    const nowSec = Date.now() / 1000;
+    const delta = tsSec > 0 ? Math.max(0, nowSec - tsSec) : 0;
+    // Supports negative playbackRate (rewind) as well as positive (fast-forward), clamped to [0, duration]
+    let pos = elapsedRaw + delta * rate;
+    if (!Number.isFinite(pos) || pos < 0) pos = 0;
+    if (mediaState.duration > 0 && pos > mediaState.duration) pos = mediaState.duration;
+
+    mediaState.playbackRate = rate;
+    seekCurrentSec = pos;
+    onLocalElapsedTimePreview(pos);
+  });
+}
+
+function stopNativeSeekSyncTimer() {
+  if (seekNativeSyncStop) {
+    safe("stopNativeSeekSync", () => seekNativeSyncStop());
+    seekNativeSyncStop = null;
+  }
+}
+
+function startNativeSeekSyncTimer(seq) {
+  stopNativeSeekSyncTimer();
+  const pollNow = () => {
+    if (!active || !isSeeking || seekMode !== "native" || seq !== seekToken) {
+      stopNativeSeekSyncTimer();
+      return;
+    }
+    if (mrHasGetInfo) {
+      requestMediaRemoteInfo("seek-sync");
+    } else {
+      const mc = getMediaController();
+      const sbInfo = (mc && canCall(mc, "_nowPlayingInfo")) ? safeCall(mc, "_nowPlayingInfo") : null;
+      if (sbInfo) applyNativeSeekSyncInfo(sbInfo);
+    }
+  };
+  pollNow();
+  seekNativeSyncStop = every(UI.seekNativeSyncInterval, pollNow);
+}
 function parseSupportedSeekCommands(rawCmds) {
   const enabled = new Set();
   if (!rawCmds) return enabled;
@@ -2455,74 +2543,165 @@ function dispatchElapsedTimeSeek(targetSec) {
   });
 }
 
-function performTimerSeekStep(dir, seq) {
+function performTimerSeekStep(dir, seq, forceDispatch) {
   if (!active || !isSeeking || seekMode !== "timer" || seq !== seekToken) {
     stopActiveSeek("timer-guard");
     return;
   }
-  const heldMs = Date.now() - seekStartMs;
-  const stepSec = heldMs >= UI.seekAccelDelayMs ? UI.seekStepFast : UI.seekStepNormal;
+  const nowMs = Date.now();
+  const heldMs = nowMs - seekStartMs;
+  const dtSec = seekLastTickMs > 0 ? Math.min(0.35, Math.max(0.05, (nowMs - seekLastTickMs) / 1000)) : UI.seekUiPreviewInterval;
+  seekLastTickMs = nowMs;
+
+  const ratePerSec = heldMs >= UI.seekAccelDelayMs ? UI.seekRateFast : UI.seekRateNormal;
   const maxDur = mediaState.duration > 0 ? mediaState.duration : Number.POSITIVE_INFINITY;
-  seekCurrentSec = Math.max(0, Math.min(maxDur, seekCurrentSec + dir * stepSec));
+  seekCurrentSec = Math.max(0, Math.min(maxDur, seekCurrentSec + dir * ratePerSec * dtSec));
 
-  // Immediately update local seek bar & elapsed/remaining labels
-  mediaState.elapsedBase = seekCurrentSec;
-  mediaState.timestampSec = Date.now() / 1000;
-  scrubHoldUntilMs = Date.now() + 1400;
+  // Smooth 0.12s local preview of BOTH progress bar fill width AND elapsed/remaining time labels
+  scrubHoldUntilMs = nowMs + 1800;
   lastTrackEndSyncKey = "";
-  renderProgressOnly();
+  onLocalElapsedTimePreview(seekCurrentSec);
 
-  dispatchElapsedTimeSeek(seekCurrentSec);
+  // Throttle actual elapsed-time dispatch to every 0.45s (prevents rewind decoder buffer stall/jumping)
+  if (forceDispatch || (nowMs - seekLastDispatchMs) >= UI.seekDispatchIntervalMs) {
+    seekLastDispatchMs = nowMs;
+    dispatchElapsedTimeSeek(seekCurrentSec);
+  }
 }
 
-function startTimerSeek(dir, seq) {
+function startTimerSeek(dir, seq, reason) {
   if (!active || !isSeeking || seq !== seekToken) return;
   if (seekMode === "timer") return;
+  stopNativeSeekSyncTimer();
   seekMode = "timer";
+  seekNativeVia = "";
   seekCurrentSec = computeLiveElapsed();
-  debugLog("[SEEK-LP] Starting timer seek fallback (dir=" + (dir > 0 ? "FF" : "REW") +
-    ", interval=" + UI.seekTimerInterval + "s, step=" + UI.seekStepNormal + "s->" + UI.seekStepFast + "s)");
-  performTimerSeekStep(dir, seq);
+  seekLastTickMs = Date.now();
+  seekLastDispatchMs = 0;
+
+  const dirLabel = dir > 0 ? "FF" : "REW";
+  const msg = "[SEEK-LP] dir=" + dirLabel + " mode=HNPSeekModeTimerFallback (" + (reason || "fallback") +
+    ", ui=" + UI.seekUiPreviewInterval + "s, send=" + UI.seekDispatchIntervalMs + "ms)";
+  debugLog(msg);
+  safeNSLog(msg);
+
+  // Initial immediate step (3s equivalent) + dispatch so response feels instant
+  const maxDur = mediaState.duration > 0 ? mediaState.duration : Number.POSITIVE_INFINITY;
+  seekCurrentSec = Math.max(0, Math.min(maxDur, seekCurrentSec + dir * 2.0));
+  seekLastDispatchMs = Date.now();
+  scrubHoldUntilMs = seekLastDispatchMs + 1800;
+  lastTrackEndSyncKey = "";
+  onLocalElapsedTimePreview(seekCurrentSec);
+  dispatchElapsedTimeSeek(seekCurrentSec);
+
   if (seekTimerStop) {
     safe("stopPrevSeekTimer", () => seekTimerStop());
     seekTimerStop = null;
   }
-  seekTimerStop = every(UI.seekTimerInterval, () => performTimerSeekStep(dir, seq));
+  seekTimerStop = every(UI.seekUiPreviewInterval, () => performTimerSeekStep(dir, seq, false));
+}
+
+function startNativeSeek(dir, seq) {
+  if (!active || !isSeeking || seq !== seekToken) return false;
+  const mc = getMediaController();
+  const dirLabel = dir > 0 ? "FF" : "REW";
+  let started = false;
+  let via = "";
+
+  // Priority 1: SBMediaController beginSeek: (1 = FF, -1 = REW)
+  if (mc && canCall(mc, "beginSeek:") && canCall(mc, "endSeek:")) {
+    safeCall(mc, "beginSeek:", dir);
+    started = true;
+    via = "SBMediaController";
+  }
+
+  // Priority 2: MRMediaRemoteSendCommand (8 = BeginFF, 10 = BeginRew)
+  if (!started) {
+    const beginCmd = dir > 0 ? MR_CMD_BEGIN_FF : MR_CMD_BEGIN_REW;
+    const attempts = [];
+    const res = sendMediaRemoteCommand(mc, beginCmd, null, attempts);
+    if (res.ok) {
+      started = true;
+      via = "MediaRemote:" + res.winner;
+    }
+  }
+
+  if (!started) return false;
+
+  seekMode = "native";
+  seekNativeVia = via === "SBMediaController" ? "SBMediaController" : "MediaRemote";
+  const msg = "[SEEK-LP] dir=" + dirLabel + " mode=HNPSeekModeNativeCommand (via=" + via + ", sync=" + UI.seekNativeSyncInterval + "s)";
+  debugLog(msg);
+  safeNSLog(msg);
+
+  // Sync progress bar & time labels every 0.2s via MRMediaRemoteGetNowPlayingInfo while native seeking
+  startNativeSeekSyncTimer(seq);
+  return true;
 }
 
 function stopActiveSeek(reason) {
-  if (!isSeeking && !seekTimerStop) return;
+  if (!isSeeking && !seekTimerStop && !seekNativeSyncStop) return;
   safe("stopSeek:" + reason, () => {
+    const wasSeeking = isSeeking;
     const prevMode = seekMode;
     const prevDir = seekDirection;
+    const prevNativeVia = seekNativeVia;
+    const finalTargetSec = seekCurrentSec;
     seekToken++;
+
+    stopNativeSeekSyncTimer();
     if (seekTimerStop) {
       safe("stopSeekTimer", () => seekTimerStop());
       seekTimerStop = null;
     }
 
-    if (isSeeking && prevMode === "standard" && prevDir !== 0) {
-      const endCmd = prevDir > 0 ? MR_CMD_END_FF : MR_CMD_END_REW;
+    if (wasSeeking && prevMode === "native" && prevDir !== 0) {
       const mc = getMediaController();
-      const attempts = [];
-      const res = sendMediaRemoteCommand(mc, endCmd, null, attempts);
-      debugLog("[SEEK-LP] Sent standard end command (" + endCmd + ") on " + reason + ": ok=" + res.ok);
-    } else if (isSeeking) {
-      debugLog("[SEEK-LP] Stopped seek (mode=" + prevMode + ", reason=" + reason + ")");
+      if (prevNativeVia === "SBMediaController" && mc && canCall(mc, "endSeek:")) {
+        safeCall(mc, "endSeek:", prevDir);
+        debugLog("[SEEK-LP] Ended native seek via SBMediaController.endSeek:(" + prevDir + ") on " + reason);
+      } else {
+        const endCmd = prevDir > 0 ? MR_CMD_END_FF : MR_CMD_END_REW;
+        const attempts = [];
+        const res = sendMediaRemoteCommand(mc, endCmd, null, attempts);
+        debugLog("[SEEK-LP] Ended native seek via cmd=" + endCmd + " on " + reason + ": ok=" + res.ok);
+      }
+    } else if (wasSeeking && prevMode === "timer") {
+      // Commit final previewed position once cleanly on finger release
+      dispatchElapsedTimeSeek(finalTargetSec);
+      onLocalElapsedTimePreview(finalTargetSec);
+      debugLog("[SEEK-LP] Committed final timer-seek position " + formatTime(finalTargetSec) + " on " + reason);
     }
 
     isSeeking = false;
     seekDirection = 0;
     seekMode = "none";
+    seekNativeVia = "";
     seekStartMs = 0;
+    seekLastTickMs = 0;
+    seekLastDispatchMs = 0;
     seekSuppressTapUntilMs = Date.now() + 350;
 
     springButtonRelease(prevButton);
     springButtonRelease(nextButton);
 
-    if (active && reason !== "detach" && reason !== "card-hidden" && reason !== "home-disappear" && reason !== "screen-off") {
-      after(0.35, () => { if (active && !isSeeking && !isScrubbing) refreshMedia("seek-lp-fast", true); });
-      after(1.1, () => { if (active && !isSeeking && !isScrubbing) refreshMedia("seek-lp-settle", true); });
+    if (active && wasSeeking && reason !== "detach" && reason !== "card-hidden" && reason !== "home-disappear" && reason !== "screen-off") {
+      // Immediate & 0.25s post-seek MRMediaRemoteGetNowPlayingInfo resync back to live playback
+      if (prevMode === "native") {
+        scrubHoldUntilMs = 0;
+        if (!requestMediaRemoteInfo("seek-end-sync")) refreshMedia("seek-end-now", true);
+      } else {
+        // Hold preview briefly while final elapsed-time seek settles in target player, then resync at 0.25s
+        scrubHoldUntilMs = Date.now() + 220;
+        if (!requestMediaRemoteInfo("seek-end-sync")) refreshMedia("seek-end-now", true);
+      }
+      after(0.25, () => {
+        if (!active || isSeeking || isScrubbing) return;
+        scrubHoldUntilMs = 0;
+        if (!requestMediaRemoteInfo("seek-end-sync")) {
+          refreshMedia("seek-end-250ms", true);
+        }
+      });
     }
     syncProgressTimerState();
   });
@@ -2547,7 +2726,10 @@ function handleButtonLongPress(dir, gesture) {
       isSeeking = true;
       seekDirection = dir;
       seekMode = "pending";
+      seekNativeVia = "";
       seekStartMs = Date.now();
+      seekLastTickMs = seekStartMs;
+      seekLastDispatchMs = 0;
       seekCurrentSec = computeLiveElapsed();
       const seq = ++seekToken;
 
@@ -2556,33 +2738,26 @@ function handleButtonLongPress(dir, gesture) {
       syncEqualizerState(false);
 
       if (mrHasGetSupportedCmds) {
-        // Safety fallback if MRMediaRemoteGetSupportedCommands takes too long
         after(0.14, () => {
           if (active && isSeeking && seekMode === "pending" && seq === seekToken) {
-            startTimerSeek(dir, seq);
+            startTimerSeek(dir, seq, "supported-cmds-timeout");
           }
         });
         querySupportedCommandsAsync((enabledSet) => {
           if (!active || !isSeeking || seekMode !== "pending" || seq !== seekToken) return;
-          // MPRemoteCommandCenter apps advertise 8 (BeginFF) / 10 (BeginRew) and may omit separate 9/11 entries
           const supportsStd = !!(enabledSet && (dir > 0
             ? (enabledSet.has(MR_CMD_BEGIN_FF) || enabledSet.has(MR_CMD_END_FF))
             : (enabledSet.has(MR_CMD_BEGIN_REW) || enabledSet.has(MR_CMD_END_REW))));
 
-          if (supportsStd) {
-            const beginCmd = dir > 0 ? MR_CMD_BEGIN_FF : MR_CMD_BEGIN_REW;
-            const attempts = [];
-            const res = sendMediaRemoteCommand(getMediaController(), beginCmd, null, attempts);
-            if (res.ok) {
-              seekMode = "standard";
-              debugLog("[SEEK-LP] Started standard seek (cmd=" + beginCmd + " via " + res.winner + ")");
-              return;
-            }
+          if (supportsStd && startNativeSeek(dir, seq)) {
+            return;
           }
-          startTimerSeek(dir, seq);
+          startTimerSeek(dir, seq, supportsStd ? "native-dispatch-failed" : "unsupported-8-11");
         });
       } else {
-        startTimerSeek(dir, seq);
+        if (!startNativeSeek(dir, seq)) {
+          startTimerSeek(dir, seq, "no-supported-cmds-api");
+        }
       }
     } else if (state === 3 || state === 4 || state === 5) { // Ended / Cancelled / Failed
       stopActiveSeek("gesture-state-" + state);
@@ -2594,19 +2769,16 @@ function handleButtonLongPress(dir, gesture) {
 function shouldJiggleBlockPreventGesture(self, other) {
   if (!other || !active || !cardView) return false;
   return safe("jiggleCanPrevent", () => {
-    // Never block pan or swipe gestures (Home Screen page swipes, Today View, App Library, Spotlight)
-    if (isKindOf(other, "UIPanGestureRecognizer") || isKindOf(other, "UISwipeGestureRecognizer")) {
+    // STRICTLY block ONLY external UILongPressGestureRecognizers (jiggle/editing mode).
+    // NEVER block UIPan, UISwipe, system home-bar / fluid-switcher, or any non-long-press gesture!
+    if (!isKindOf(other, "UILongPressGestureRecognizer")) {
       return false;
     }
-    // Never block gestures attached to cardView itself or any descendant view (scrub bar, artwork tap, prev/next long-press)
+    // Never block gestures attached to cardView itself or any descendant view (scrub bar, prev/next long-press)
     const otherView = canCall(other, "view") ? safeCall(other, "view") : null;
-    if (otherView) {
-      if (isSameObj(otherView, cardView)) return false;
-      if (canCall(otherView, "isDescendantOfView:") && safeCall(otherView, "isDescendantOfView:", cardView)) {
-        return false;
-      }
+    if (otherView && isViewInsideCard(otherView)) {
+      return false;
     }
-    // Block ancestor/SpringBoard long-press recognizers (jiggle/editing mode)
     return true;
   }, false);
 }
@@ -2614,12 +2786,16 @@ function shouldJiggleBlockPreventGesture(self, other) {
 function shouldJiggleBlockBePreventedBy(self, other) {
   if (!other || !active || !cardView) return true;
   return safe("jiggleCanBePrevented", () => {
-    // Allow Home Screen pan/swipe gestures to supersede the jiggle blocker cleanly
-    if (isKindOf(other, "UIPanGestureRecognizer") || isKindOf(other, "UISwipeGestureRecognizer")) {
-      return true;
+    // Only refuse prevention by UILongPressGestureRecognizers or widget child gestures;
+    // ALWAYS allow system gestures, home-bar gestures, pan, swipe, etc. to supersede cleanly!
+    if (isKindOf(other, "UILongPressGestureRecognizer")) {
+      return false;
     }
-    // Never allow SpringBoard's ancestor long-press (or child gestures) to prevent this blocker
-    return false;
+    const otherView = canCall(other, "view") ? safeCall(other, "view") : null;
+    if (otherView && isViewInsideCard(otherView)) {
+      return false;
+    }
+    return true;
   }, true);
 }
 
@@ -5185,7 +5361,10 @@ function detach(reason) {
     isSeeking = false;
     seekDirection = 0;
     seekMode = "none";
+    seekNativeVia = "";
     seekStartMs = 0;
+    seekLastTickMs = 0;
+    seekLastDispatchMs = 0;
     seekCurrentSec = 0;
     seekToken++;
     seekSuppressTapUntilMs = 0;

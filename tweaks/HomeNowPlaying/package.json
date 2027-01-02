@@ -1,7 +1,7 @@
 {
   "id": "com.kzlooo.homenowplaying",
   "name": "HomeNowPlaying",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "author": "kzlOOO",
   "section": "Home Screen",
   "description": "Native iOS 27 Liquid Glass Now Playing card for the Home Screen dock area with artwork tap-to-open app, long-press rewind/fast-forward seek, jiggle-mode guard, Dynamic Island waveform mirroring, musical 6-bar equalizer with artwork accent colors, interactive seek bar, and battery-optimized sleep lifecycle.",
@@ -94,7 +94,7 @@
     },
     {
       "key": "note1",
-      "title": "v1.1.1: Restored Resident Mode under jinsb 192KB limit, transparent front UIButton for artwork tap, SpringBoard gestureRecognizer:shouldReceiveTouch: jiggle-mode guard + ancestor debug probe, and long-press prev/next seek.",
+      "title": "v1.1.2: Safe async UIApplication/LSApplicationWorkspace app launch (no home-bar freeze), strict external-long-press jiggle guard, SBMediaController beginSeek/endSeek + 0.2s live seek bar sync, and smooth throttled timer seek fallback.",
       "kind": "note"
     }
   ]
