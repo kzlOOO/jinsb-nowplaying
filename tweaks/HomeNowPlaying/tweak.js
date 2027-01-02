@@ -270,7 +270,6 @@ let prevLongPressGesture = null;
 let nextLongPressGesture = null;
 let jiggleBlockGesture = null;
 let jiggleBlockGestureClass = null;
-let ancestorJiggleProbed = false;
 let impactGenerator = null;
 let isScrubbing = false;
 let scrubRatio = 0;
@@ -2679,10 +2678,8 @@ function startTimerSeek(dir, seq, reason) {
   seekLastDispatchMs = 0;
 
   const dirLabel = dir > 0 ? "FF" : "REW";
-  const msg = "[SEEK-LP] dir=" + dirLabel + " mode=HNPSeekModeTimerFallback (" + (reason || "fallback") +
-    ", ui=" + UI.seekUiPreviewInterval + "s, send=" + UI.seekDispatchIntervalMs + "ms)";
-  debugLog(msg);
-  safeNSLog(msg);
+  debugLog("[SEEK-LP] dir=" + dirLabel + " mode=HNPSeekModeTimerFallback (" + (reason || "fallback") +
+    ", ui=" + UI.seekUiPreviewInterval + "s, send=" + UI.seekDispatchIntervalMs + "ms)");
 
   // Initial immediate step (3s equivalent) + dispatch so response feels instant
   const maxDur = mediaState.duration > 0 ? mediaState.duration : Number.POSITIVE_INFINITY;
@@ -2714,9 +2711,7 @@ function startNativeSeek(dir, seq) {
 
   seekMode = "native";
   const via = res.winner || "MediaRemote";
-  const msg = "[SEEK-LP] dir=" + dirLabel + " mode=HNPSeekModeNativeCommand (cmd=" + beginCmd + ", via=" + via + ", sync=" + UI.seekNativeSyncInterval + "s)";
-  debugLog(msg);
-  safeNSLog(msg);
+  debugLog("[SEEK-LP] dir=" + dirLabel + " mode=HNPSeekModeNativeCommand (cmd=" + beginCmd + ", via=" + via + ", sync=" + UI.seekNativeSyncInterval + "s)");
 
   // Sync progress bar & time labels every 0.2s via MRMediaRemoteGetNowPlayingInfo while native seeking
   startNativeSeekSyncTimer(seq);
@@ -2915,19 +2910,6 @@ function wireJiggleBlockGesture(rootCard) {
   });
 }
 
-// Safe 1-argument NSLog helper (escapes '%' -> '%%' so zero variadic stack args are ever read on ARM64)
-function safeNSLog(message) {
-  safe("nslog", () => {
-    if (!mrTools || typeof mrTools.C !== "function" || typeof mrTools.keep !== "function") return;
-    const escaped = "[HomeNowPlaying] " + String(message).replace(/%/g, "%%");
-    const kept = mrTools.keep(escaped);
-    if (kept && kept.p && kept.p !== 0n) {
-      mrTools.C("NSLog", kept.p);
-      if (kept.inv === null) { /* keep alive */ }
-    }
-  });
-}
-
 function isViewInsideCard(view) {
   if (!view || !cardView) return false;
   if (isSameObj(view, cardView)) return true;
@@ -2959,12 +2941,11 @@ function shouldBlockAncestorLongPressTouch(gr, touch) {
   }, false);
 }
 
-// Inspects ancestor views' UILongPressGestureRecognizers, logs them (jinsb Log + NSLog),
-// and hooks gestureRecognizer:shouldReceiveTouch: on SpringBoard's editing-mode delegate classes.
+// Inspects ancestor views' UILongPressGestureRecognizers and hooks
+// gestureRecognizer:shouldReceiveTouch: on SpringBoard's editing-mode delegate classes.
 function inspectAndHookAncestorLongPressDelegates() {
   safe("inspectJiggleGestures", () => {
     const discoveredDelegates = new Set();
-    const entries = [];
     const visitedViews = [];
     const addViewIfNew = (v) => {
       if (!v) return;
@@ -2989,14 +2970,10 @@ function inspectAndHookAncestorLongPressDelegates() {
     for (const v of visitedViews) {
       const grs = canCall(v, "gestureRecognizers") ? safeCall(v, "gestureRecognizers") : null;
       if (!Array.isArray(grs) || !grs.length) continue;
-      const vCls = classNameOf(v);
       for (const gr of grs) {
         if (!gr || !isKindOf(gr, "UILongPressGestureRecognizer")) continue;
-        const grCls = classNameOf(gr);
         const del = canCall(gr, "delegate") ? safeCall(gr, "delegate") : null;
-        const delCls = del ? classNameOf(del) : "<nil>";
-        const minDur = canCall(gr, "minimumPressDuration") ? toSafeNumber(safeCall(gr, "minimumPressDuration"), NaN) : NaN;
-        entries.push(vCls + ":" + grCls + "(del=" + delCls + (Number.isFinite(minDur) ? (",min=" + minDur.toFixed(2) + "s") : "") + ")");
+        const delCls = del ? classNameOf(del) : "";
         if (delCls && delCls.charAt(0) !== "<" && !/^Jinsb/.test(delCls) && delCls !== "UIView" && delCls !== "NSObject") {
           discoveredDelegates.add(delCls);
         }
@@ -3040,13 +3017,8 @@ function inspectAndHookAncestorLongPressDelegates() {
       }
     }
 
-    if (!ancestorJiggleProbed) {
-      ancestorJiggleProbed = true;
-      const summary = "[JIGGLE-PROBE] Ancestor UILongPress(" + entries.length + "): " +
-        (entries.length ? entries.join(" | ") : "none") +
-        " || hooked shouldReceiveTouch: [" + (hookedDelegates.length ? hookedDelegates.join(", ") : "none") + "]";
-      log(summary);
-      safeNSLog(summary);
+    if (hookedDelegates.length) {
+      debugLog("Hooked jiggle-guard shouldReceiveTouch on: [" + hookedDelegates.join(", ") + "]");
     }
   });
 }
@@ -5446,7 +5418,6 @@ function detach(reason) {
     prevLongPressGesture = null;
     nextLongPressGesture = null;
     jiggleBlockGesture = null;
-    ancestorJiggleProbed = false;
     impactGenerator = null;
     isScrubbing = false;
     scrubRatio = 0;

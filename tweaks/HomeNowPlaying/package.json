@@ -94,7 +94,7 @@
     },
     {
       "key": "note1",
-      "title": "v1.2.1: Internal code cleanup & consistency polish (removed dead code/vars, unified icon-page naming, and full timer/timestamp reset on detach).",
+      "title": "v1.2.1: Artwork tap to open Now Playing app, long-press rewind/fast-forward with live seek bar sync, jiggle-mode guard, unified transport button brightness, and all Home Screen icon pages support.",
       "kind": "note"
     }
   ]
