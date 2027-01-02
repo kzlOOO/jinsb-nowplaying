@@ -1,4 +1,4 @@
-// HomeNowPlaying (v1.1.3) for jinsb
+// HomeNowPlaying (v1.1.4) for jinsb
 // Target: iPhone 17 Pro / iOS 27.2.1 (SpringBoard Home Screen Page 1 dock area)
 // Native iOS 27 Liquid Glass Now Playing card:
 //   - Attached directly to SBRootFolderView for guaranteed button & scrub bar hit-testing
@@ -12,7 +12,7 @@
 //   - Production logging (1-line startup summary + errors only by default; optional Debug Logging switch)
 // Compatible with both resident mode (resident.js) and bridge mode (Script.m).
 
-const VERSION = "1.1.3";
+const VERSION = "1.1.4";
 const TAG = 0x484E50;          // "HNP" (4738640)
 const BTN_PREV_TAG = 0x484E51;
 const BTN_TOGGLE_TAG = 0x484E52;
@@ -2607,43 +2607,17 @@ function startNativeSeek(dir, seq) {
   if (!active || !isSeeking || seq !== seekToken) return false;
   const mc = getMediaController();
   const dirLabel = dir > 0 ? "FF" : "REW";
-  let started = false;
-  let via = "";
-
-  // Priority 1a: SBMediaController beginSeek: / endSeek: (1 = FF, -1 = REW), verifying BOOL result
-  if (mc && canCall(mc, "beginSeek:") && canCall(mc, "endSeek:")) {
-    const res = safeCall(mc, "beginSeek:", dir);
-    if (res !== false && res !== 0 && res !== null) {
-      started = true;
-      via = "SBMediaController:beginSeek";
-    }
-  }
-
-  // Priority 1b: SBMediaController beginSeek:eventSource: / endSeek:eventSource:
-  if (!started && mc && canCall(mc, "beginSeek:eventSource:") && canCall(mc, "endSeek:eventSource:")) {
-    const res = safeCall(mc, "beginSeek:eventSource:", dir, 0);
-    if (res !== false && res !== 0 && res !== null) {
-      started = true;
-      via = "SBMediaController:beginSeekEventSource";
-    }
-  }
-
-  // Priority 2: MRMediaRemoteSendCommand (8 = BeginFF, 10 = BeginRew)
-  if (!started) {
-    const beginCmd = dir > 0 ? MR_CMD_BEGIN_FF : MR_CMD_BEGIN_REW;
-    const attempts = [];
-    const res = sendMediaRemoteCommand(mc, beginCmd, null, attempts);
-    if (res.ok) {
-      started = true;
-      via = "MediaRemote:" + res.winner;
-    }
-  }
-
-  if (!started) return false;
+  // Use explicit unambiguous MRCommand IDs (8=BeginFF, 9=EndFF, 10=BeginRew, 11=EndRew)
+  // via SBMediaController._sendMediaCommand:options: -> MRNowPlayingRequest -> MRMediaRemoteSendCommand.
+  // Avoids SBMediaController.beginSeek:(int) whose undocumented direction enum reverses FF into REW on iOS 27!
+  const beginCmd = dir > 0 ? MR_CMD_BEGIN_FF : MR_CMD_BEGIN_REW;
+  const attempts = [];
+  const res = sendMediaRemoteCommand(mc, beginCmd, null, attempts);
+  if (!res.ok) return false;
 
   seekMode = "native";
-  seekNativeVia = via;
-  const msg = "[SEEK-LP] dir=" + dirLabel + " mode=HNPSeekModeNativeCommand (via=" + via + ", sync=" + UI.seekNativeSyncInterval + "s)";
+  seekNativeVia = res.winner || "MediaRemote";
+  const msg = "[SEEK-LP] dir=" + dirLabel + " mode=HNPSeekModeNativeCommand (cmd=" + beginCmd + ", via=" + seekNativeVia + ", sync=" + UI.seekNativeSyncInterval + "s)";
   debugLog(msg);
   safeNSLog(msg);
 
@@ -2658,7 +2632,6 @@ function stopActiveSeek(reason) {
     const wasSeeking = isSeeking;
     const prevMode = seekMode;
     const prevDir = seekDirection;
-    const prevNativeVia = seekNativeVia;
     const finalTargetSec = seekCurrentSec;
     seekToken++;
 
@@ -2670,18 +2643,10 @@ function stopActiveSeek(reason) {
 
     if (wasSeeking && prevMode === "native" && prevDir !== 0) {
       const mc = getMediaController();
-      if (prevNativeVia === "SBMediaController:beginSeek" && mc && canCall(mc, "endSeek:")) {
-        safeCall(mc, "endSeek:", prevDir);
-        debugLog("[SEEK-LP] Ended native seek via SBMediaController.endSeek:(" + prevDir + ") on " + reason);
-      } else if (prevNativeVia === "SBMediaController:beginSeekEventSource" && mc && canCall(mc, "endSeek:eventSource:")) {
-        safeCall(mc, "endSeek:eventSource:", prevDir, 0);
-        debugLog("[SEEK-LP] Ended native seek via SBMediaController.endSeek:eventSource:(" + prevDir + ",0) on " + reason);
-      } else {
-        const endCmd = prevDir > 0 ? MR_CMD_END_FF : MR_CMD_END_REW;
-        const attempts = [];
-        const res = sendMediaRemoteCommand(mc, endCmd, null, attempts);
-        debugLog("[SEEK-LP] Ended native seek via cmd=" + endCmd + " on " + reason + ": ok=" + res.ok);
-      }
+      const endCmd = prevDir > 0 ? MR_CMD_END_FF : MR_CMD_END_REW;
+      const attempts = [];
+      const res = sendMediaRemoteCommand(mc, endCmd, null, attempts);
+      debugLog("[SEEK-LP] Ended native seek via cmd=" + endCmd + " on " + reason + ": ok=" + res.ok);
     } else if (wasSeeking && prevMode === "timer") {
       // Commit final previewed position once cleanly on finger release
       dispatchElapsedTimeSeek(finalTargetSec);
