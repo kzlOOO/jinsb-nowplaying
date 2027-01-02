@@ -1,4 +1,4 @@
-// HomeNowPlaying (v1.3.1) for jinsb
+// HomeNowPlaying (v1.3.2) for jinsb
 // Target: iPhone 17 Pro / iOS 27.2.1 (SpringBoard Home Screen icon pages dock area)
 // Native iOS 27 Liquid Glass Now Playing card:
 //   - Attached directly to SBRootFolderView for guaranteed button & scrub bar hit-testing across all icon pages
@@ -12,7 +12,7 @@
 //   - Production logging (1-line startup summary + errors only by default; optional Debug Logging switch)
 // Compatible with both resident mode (resident.js) and bridge mode (Script.m).
 
-const VERSION = "1.3.1";
+const VERSION = "1.3.2";
 const TAG = 0x484E50;          // "HNP" (4738640)
 const BTN_PREV_TAG = 0x484E51;
 const BTN_TOGGLE_TAG = 0x484E52;
@@ -55,22 +55,22 @@ const UI = {
   cardShadowRadius: 20,
   cardShadowOffsetY: 8,
 
-  // Inner padding & vertical rhythm
-  padX: 18,                    // concentric: cardCorner(32) - padX(18) = artworkCorner(14)
-  padTop: 18,
-  padBottom: 12,
-  topToMidGap: 18,
-  midToBottomGap: 10,
+  // Inner padding & vertical rhythm (compact 180pt height preserved with 67pt artwork)
+  padX: 16,                    // concentric: cardCorner(32) - padX(16) = artworkCorner(16)
+  padTop: 16,
+  padBottom: 11,
+  topToMidGap: 14,
+  midToBottomGap: 8,
 
-  // Top row: concentric artwork with soft shadow, tight typography, delicate 6-bar equalizer
-  artworkSize: 58,             // pt (56..60 square)
-  artworkCornerRadius: 14,     // concentric continuous curve (12..14pt)
+  // Top row: concentric artwork (+15% -> 67pt) with soft shadow, tight typography, delicate 6-bar equalizer
+  artworkSize: 67,             // pt (58 * 1.15 = 66.7 -> integer 67pt square)
+  artworkCornerRadius: 16,     // concentric continuous curve (16/67 = 23.9%)
   artworkGap: 14,
-  artworkThumbPx: 174,         // @3x thumbnail target for 58pt
+  artworkThumbPx: 201,         // @3x thumbnail target for 67pt (67 * 3)
   artworkShadowOpacity: 0.26,  // soft depth shadow behind artwork
   artworkShadowRadius: 8,
   artworkShadowOffsetY: 4,
-  placeholderSymbolSize: 23,
+  placeholderSymbolSize: 26,
 
   titleFontSize: 16.5,         // SF Pro Semibold 16..17pt
   titleFontWeight: 0.3,        // UIFontWeightSemibold
@@ -195,7 +195,7 @@ const UI = {
   slideOutDuration: 0.16,      // crisp slide off bottom edge
   slideInDuration: 0.20,       // smooth rise back into dock area
   slideExtraMargin: 48,        // extra pt past bottom edge to guarantee full clearance
-  defaultAutoHideMinutes: 3,   // 0 = disabled
+  defaultAutoHideMinutes: 5,   // 5 min (300s) default idle/standby auto-hide; 0 = disabled
   heartbeatInterval: 15        // low-frequency safety heartbeat (active on Home Screen only; zero MediaRemote polling)
 };
 
@@ -354,6 +354,7 @@ let detectedProbesLogged = false;
 let pausedSinceMs = 0;
 let autoHideTimerToken = 0;
 let autoHideDeadlineMs = 0;
+let autoHideTimerStop = null;
 
 // Event / target / bridge handles
 let actionTarget = null;
@@ -1028,6 +1029,16 @@ function extendSeekPlayStateHold(graceSec) {
   });
 }
 
+function cancelAutoHideTimer() {
+  autoHideTimerToken++;
+  autoHideDeadlineMs = 0;
+  if (autoHideTimerStop) {
+    const fn = autoHideTimerStop;
+    autoHideTimerStop = null;
+    if (typeof fn === "function") safe("stopAutoHideTimer", () => fn());
+  }
+}
+
 // Auto-Hide manager: ONLY updates isIdleHidden — NEVER evaluates page/Today/Library/Folder state!
 function updateAutoHideState(trigger, animated) {
   safe("autoHide", () => {
@@ -1036,8 +1047,7 @@ function updateAutoHideState(trigger, animated) {
     if (effectiveDisplayIsPlaying()) {
       const wasIdleHidden = isIdleHidden;
       pausedSinceMs = 0;
-      autoHideTimerToken++;
-      autoHideDeadlineMs = 0;
+      cancelAutoHideTimer();
       isIdleHidden = false;
       if (wasIdleHidden) {
         debugLog("Auto-hide cleared: playback resumed");
@@ -1048,8 +1058,7 @@ function updateAutoHideState(trigger, animated) {
     }
 
     if (mins <= 0) {
-      autoHideTimerToken++;
-      autoHideDeadlineMs = 0;
+      cancelAutoHideTimer();
       if (isIdleHidden) {
         isIdleHidden = false;
         debugLog("Auto-hide disabled (0 min): restoring card");
@@ -1067,8 +1076,7 @@ function updateAutoHideState(trigger, animated) {
     const elapsedMs = Date.now() - pausedSinceMs;
     const targetDeadlineMs = pausedSinceMs + timeoutMs;
     if (elapsedMs >= timeoutMs) {
-      autoHideTimerToken++;
-      autoHideDeadlineMs = 0;
+      cancelAutoHideTimer();
       if (!isIdleHidden) {
         isIdleHidden = true;
         debugLog("Auto-hide triggered after " + mins + " min paused/idle");
@@ -1077,11 +1085,13 @@ function updateAutoHideState(trigger, animated) {
     } else {
       isIdleHidden = false;
       if (Math.abs(autoHideDeadlineMs - targetDeadlineMs) > 1000) {
+        cancelAutoHideTimer();
         autoHideDeadlineMs = targetDeadlineMs;
-        const token = ++autoHideTimerToken;
+        const token = autoHideTimerToken;
         const waitSec = Math.max(0.5, (timeoutMs - elapsedMs) / 1000);
-        after(waitSec, () => {
+        autoHideTimerStop = after(waitSec, () => {
           if (!active || token !== autoHideTimerToken) return;
+          autoHideTimerStop = null;
           autoHideDeadlineMs = 0;
           updateAutoHideState("autoHide-timer", true);
         });
@@ -1448,6 +1458,12 @@ function markUserInteractiveWake() {
   if (!homeScreenActive) {
     homeScreenActive = true;
   }
+  // Reset idle/standby auto-hide countdown cleanly on any button tap, seek, scrub, or artwork tap
+  pausedSinceMs = 0;
+  cancelAutoHideTimer();
+  if (!effectiveDisplayIsPlaying()) {
+    updateAutoHideState("user-interaction", false);
+  }
   startHeartbeatTimer();
 }
 
@@ -1498,11 +1514,11 @@ function runHeartbeatTick() {
   }
 
   // Catch auto-hide elapsed while device slept or screen was off (decoupled from page visibility)
-  if (!mediaState.isPlaying && !isIdleHidden && pausedSinceMs > 0) {
+  if (!effectiveDisplayIsPlaying() && !isIdleHidden && pausedSinceMs > 0) {
     const mins = prefNumber("autoHideMinutes", 0, 30, UI.defaultAutoHideMinutes);
     if (mins > 0 && (Date.now() - pausedSinceMs) >= mins * 60000) {
+      cancelAutoHideTimer();
       isIdleHidden = true;
-      autoHideDeadlineMs = 0;
       debugLog("Auto-hide triggered (heartbeat) after " + mins + " min paused/idle");
       applyCardVisibility("heartbeat", "autoHide:paused", true);
     }
@@ -2079,8 +2095,7 @@ function scheduleMediaRefresh(delaySec, reason, passiveNotification) {
         if (safeCall(mc, "isPlaying")) {
           pausedSinceMs = 0;
           isIdleHidden = false;
-          autoHideTimerToken++;
-          autoHideDeadlineMs = 0;
+          cancelAutoHideTimer();
         } else if (pausedSinceMs <= 0) {
           pausedSinceMs = Date.now();
         }
@@ -5535,7 +5550,7 @@ function layoutCardSubviews(w, h) {
   lastCardHeight = h;
   const padX = UI.padX;
   const delta = h - UI.defaultHeight;
-  const topY = Math.max(12, Math.round(UI.padTop + delta * 0.18));
+  const topY = Math.max(10, Math.round(UI.padTop + delta * 0.18));
   const artSize = UI.artworkSize;
   const cornerRadius = prefCornerRadius(h);
 
@@ -5588,7 +5603,7 @@ function layoutCardSubviews(w, h) {
   }
 
   // ---- Row 2: Compact Elapsed + Interactive Vibrancy Progress Bar (30pt hit target) + Compact Remaining ----
-  const topGap = Math.max(10, Math.round(UI.topToMidGap + delta * 0.28));
+  const topGap = Math.max(8, Math.round(UI.topToMidGap + delta * 0.28));
   const progRowY = topY + artSize + topGap;
   const eW = UI.elapsedLabelWidth;
   const rW = UI.remainingLabelWidth;
@@ -6272,8 +6287,7 @@ function detach(reason) {
     dismissingLibraryUntilMs = 0;
     spotlightOverlayActive = false;
     pausedSinceMs = 0;
-    autoHideTimerToken++;
-    autoHideDeadlineMs = 0;
+    cancelAutoHideTimer();
     startupSummaryLogged = false;
     if (reason) debugLog("Detached (" + reason + ")");
   });
@@ -6457,8 +6471,7 @@ onSwitch(on => {
     lastLoggedSignature = "";
     pausedSinceMs = 0;
     isIdleHidden = false;
-    autoHideTimerToken++;
-    autoHideDeadlineMs = 0;
+    cancelAutoHideTimer();
     mediaDirtyWhileSleeping = false;
     homeScreenActive = true;
     displayOff = !isScreenOnAndUnlocked();
