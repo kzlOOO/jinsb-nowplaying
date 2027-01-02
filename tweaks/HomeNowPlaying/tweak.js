@@ -1,4 +1,4 @@
-// HomeNowPlaying (v1.1.2) for jinsb
+// HomeNowPlaying (v1.1.3) for jinsb
 // Target: iPhone 17 Pro / iOS 27.2.1 (SpringBoard Home Screen Page 1 dock area)
 // Native iOS 27 Liquid Glass Now Playing card:
 //   - Attached directly to SBRootFolderView for guaranteed button & scrub bar hit-testing
@@ -12,7 +12,7 @@
 //   - Production logging (1-line startup summary + errors only by default; optional Debug Logging switch)
 // Compatible with both resident mode (resident.js) and bridge mode (Script.m).
 
-const VERSION = "1.1.2";
+const VERSION = "1.1.3";
 const TAG = 0x484E50;          // "HNP" (4738640)
 const BTN_PREV_TAG = 0x484E51;
 const BTN_TOGGLE_TAG = 0x484E52;
@@ -1779,6 +1779,8 @@ function probeMediaControlSelectorsOnce() {
       "pauseForEventSource:",
       "beginSeek:",
       "endSeek:",
+      "beginSeek:eventSource:",
+      "endSeek:eventSource:",
       "changeTrack:eventSource:",
       "nowPlayingApplication",
       "hasTrack",
@@ -2608,11 +2610,22 @@ function startNativeSeek(dir, seq) {
   let started = false;
   let via = "";
 
-  // Priority 1: SBMediaController beginSeek: (1 = FF, -1 = REW)
+  // Priority 1a: SBMediaController beginSeek: / endSeek: (1 = FF, -1 = REW), verifying BOOL result
   if (mc && canCall(mc, "beginSeek:") && canCall(mc, "endSeek:")) {
-    safeCall(mc, "beginSeek:", dir);
-    started = true;
-    via = "SBMediaController";
+    const res = safeCall(mc, "beginSeek:", dir);
+    if (res !== false && res !== 0 && res !== null) {
+      started = true;
+      via = "SBMediaController:beginSeek";
+    }
+  }
+
+  // Priority 1b: SBMediaController beginSeek:eventSource: / endSeek:eventSource:
+  if (!started && mc && canCall(mc, "beginSeek:eventSource:") && canCall(mc, "endSeek:eventSource:")) {
+    const res = safeCall(mc, "beginSeek:eventSource:", dir, 0);
+    if (res !== false && res !== 0 && res !== null) {
+      started = true;
+      via = "SBMediaController:beginSeekEventSource";
+    }
   }
 
   // Priority 2: MRMediaRemoteSendCommand (8 = BeginFF, 10 = BeginRew)
@@ -2629,7 +2642,7 @@ function startNativeSeek(dir, seq) {
   if (!started) return false;
 
   seekMode = "native";
-  seekNativeVia = via === "SBMediaController" ? "SBMediaController" : "MediaRemote";
+  seekNativeVia = via;
   const msg = "[SEEK-LP] dir=" + dirLabel + " mode=HNPSeekModeNativeCommand (via=" + via + ", sync=" + UI.seekNativeSyncInterval + "s)";
   debugLog(msg);
   safeNSLog(msg);
@@ -2657,9 +2670,12 @@ function stopActiveSeek(reason) {
 
     if (wasSeeking && prevMode === "native" && prevDir !== 0) {
       const mc = getMediaController();
-      if (prevNativeVia === "SBMediaController" && mc && canCall(mc, "endSeek:")) {
+      if (prevNativeVia === "SBMediaController:beginSeek" && mc && canCall(mc, "endSeek:")) {
         safeCall(mc, "endSeek:", prevDir);
         debugLog("[SEEK-LP] Ended native seek via SBMediaController.endSeek:(" + prevDir + ") on " + reason);
+      } else if (prevNativeVia === "SBMediaController:beginSeekEventSource" && mc && canCall(mc, "endSeek:eventSource:")) {
+        safeCall(mc, "endSeek:eventSource:", prevDir, 0);
+        debugLog("[SEEK-LP] Ended native seek via SBMediaController.endSeek:eventSource:(" + prevDir + ",0) on " + reason);
       } else {
         const endCmd = prevDir > 0 ? MR_CMD_END_FF : MR_CMD_END_REW;
         const attempts = [];
@@ -2681,6 +2697,8 @@ function stopActiveSeek(reason) {
     seekLastTickMs = 0;
     seekLastDispatchMs = 0;
     seekSuppressTapUntilMs = Date.now() + 350;
+    // Restore normal playbackRate immediately so negative/fast seek rate never lingers before seek-end-sync returns
+    mediaState.playbackRate = mediaState.isPlaying ? 1 : 0;
 
     springButtonRelease(prevButton);
     springButtonRelease(nextButton);

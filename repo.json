@@ -5,12 +5,12 @@
     {
       "id": "com.kzlooo.homenowplaying",
       "name": "HomeNowPlaying",
-      "version": "1.1.2",
+      "version": "1.1.3",
       "author": "kzlOOO",
       "description": "Native iOS 27 Liquid Glass Now Playing card for the Home Screen dock area with artwork tap-to-open app, long-press rewind/fast-forward seek, jiggle-mode guard, Dynamic Island waveform mirroring, musical 6-bar equalizer with artwork accent colors, interactive seek bar, and battery-optimized sleep lifecycle.",
       "section": "Home Screen",
-      "file": "packages/com.kzlooo.homenowplaying-1.1.2.json",
-      "sha256": "98216dcbeb971c87fef0ceee53337356c0ef4eb2970d5be7f530dbd398504835"
+      "file": "packages/com.kzlooo.homenowplaying-1.1.3.json",
+      "sha256": "39788d1cae2cce25712571f1fa023d60a0157bfc05490584beb10f2847f9a157"
     }
   ]
 }
