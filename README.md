@@ -35,5 +35,5 @@ python3 scripts/build_source.py
 
 Inject 後、jinsb の **Log** タブに以下のように出力されます：
 
-- 成功時: `[JS com.kzlooo.homenowplaying] HomeNowPlaying v1.2.1 ready [resident] | material=UIGlassEffect | hooks=... | ...`
+- 成功時: `[JS com.kzlooo.homenowplaying] HomeNowPlaying v1.3.2 ready [resident] | material=UIGlassEffect | hooks=... | ...`
 - 失敗時: `[JS com.kzlooo.homenowplaying] View add FAILED (...): ...`
