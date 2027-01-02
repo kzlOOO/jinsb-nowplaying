@@ -1,4 +1,4 @@
-// HomeNowPlaying (v1.0.2) for jinsb
+// HomeNowPlaying (v1.1.0) for jinsb
 // Target: iPhone 17 Pro / iOS 27.2.1 (SpringBoard Home Screen Page 1 dock area)
 // Native iOS 27 Liquid Glass Now Playing card:
 //   - Attached directly to SBRootFolderView for guaranteed button & scrub bar hit-testing
@@ -12,7 +12,7 @@
 //   - Production logging (1-line startup summary + errors only by default; optional Debug Logging switch)
 // Compatible with both resident mode (resident.js) and bridge mode (Script.m).
 
-const VERSION = "1.0.2";
+const VERSION = "1.1.0";
 const TAG = 0x484E50;          // "HNP" (4738640)
 const BTN_PREV_TAG = 0x484E51;
 const BTN_TOGGLE_TAG = 0x484E52;
@@ -173,6 +173,15 @@ const UI = {
   buttonPressDownDuration: 0.08,
   buttonSpringStiffness: 380.0,
   buttonSpringDamping: 18.0,
+  artworkTapScale: 0.92,       // subtle shrink pulse when tapping artwork to open Now Playing app
+  artworkTapDownDuration: 0.08,
+  seekLongPressDuration: 0.35, // prev/next long-press threshold for rewind/fast-forward
+  seekTimerInterval: 0.25,     // fallback timer seek tick interval (sec)
+  seekStepNormal: 3,           // fallback seek step during first 2s (sec)
+  seekStepFast: 6,             // accelerated fallback seek step after 2s hold (sec)
+  seekAccelDelayMs: 2000,      // hold duration before accelerating 3s -> 6s
+  jiggleBlockDuration: 0.25,   // custom card-root long-press duration to block Home Screen jiggle mode
+  jiggleBlockMovement: 10.0,   // allowable movement (pt) before cancelling jiggle-block recognizer
 
   // Smooth bottom-edge slide durations (alpha stays 1.0 always -> zero glass/border flicker!)
   slideOutDuration: 0.16,      // crisp slide off bottom edge
@@ -205,6 +214,10 @@ const MR_RATE = "kMRMediaRemoteNowPlayingInfoPlaybackRate";
 const MR_CMD_TOGGLE = 2;             // kMRTogglePlayPause
 const MR_CMD_NEXT = 4;               // kMRNextTrack
 const MR_CMD_PREV = 5;               // kMRPreviousTrack
+const MR_CMD_BEGIN_FF = 8;           // kMRBeginFastForward
+const MR_CMD_END_FF = 9;             // kMREndFastForward
+const MR_CMD_BEGIN_REW = 10;         // kMRBeginRewind
+const MR_CMD_END_REW = 11;           // kMREndRewind
 const MR_CMD_CHANGE_POSITION = 24;   // kMRChangePlaybackPositionCommand
 const MR_OPT_PLAYBACK_POSITION = "kMRMediaRemoteOptionPlaybackPosition";
 
@@ -251,9 +264,23 @@ let progressTrack = null;
 let progressFill = null;
 let scrubPressGesture = null;
 let scrubTapGesture = null;
+let artworkTapGesture = null;
+let prevLongPressGesture = null;
+let nextLongPressGesture = null;
+let jiggleBlockGesture = null;
+let jiggleBlockGestureClass = null;
+let impactGenerator = null;
 let isScrubbing = false;
 let scrubRatio = 0;
 let scrubHoldUntilMs = 0;
+let isSeeking = false;
+let seekDirection = 0;         // -1 = rewind, +1 = fast-forward, 0 = idle
+let seekMode = "none";         // "none" | "pending" | "standard" | "timer"
+let seekStartMs = 0;
+let seekCurrentSec = 0;
+let seekTimerStop = null;
+let seekToken = 0;
+let seekSuppressTapUntilMs = 0;
 let prevButton = null;
 let toggleButton = null;
 let nextButton = null;
@@ -300,8 +327,24 @@ let startupSummaryLogged = false;
 let mrTools = null;
 let mrHasGetInfo = false;
 let mrHasSendCmd = false;
+let mrHasGetClient = false;
+let mrHasClientBundleId = false;
+let mrHasClientParentBundleId = false;
+let mrHasGetSupportedCmds = false;
+let mrHasCmdInfoGetCmd = false;
+let mrHasCmdInfoGetEnabled = false;
+let mrHasSetElapsedTime = false;
 let mrMainQueue = 0n;
 let mrCallbackBlock = null;
+let mrClientCallbackBlock = null;
+let mrClientPendingCb = null;
+let mrClientInFlight = false;
+let mrSupportedCmdsBlock = null;
+let mrSupportedCmdsPendingCb = null;
+let mrCmdsInFlight = false;
+let mrClientLastMs = 0;
+let mrCmdsLastMs = 0;
+let appLaunchSeq = 0;
 let mrInFlight = false;
 let mrLastRequestMs = 0;
 let mrRequestMode = "fallback"; // "fallback" | "supplement"
@@ -908,6 +951,9 @@ function applyCardVisibility(trigger, reason, animated) {
       " [reason=" + effReason + ", trigger=" + trigger + "]");
 
     isCardVisible = shouldShow;
+    if (!shouldShow) {
+      stopActiveSeek("card-hidden");
+    }
     safeCall(cardView, "setUserInteractionEnabled:", shouldShow);
     safeCall(cardView, "setAlpha:", 1.0);
 
@@ -1274,18 +1320,19 @@ function syncProgressTimerState() {
     mediaState.hasTrack &&
     mediaState.isPlaying &&
     mediaState.duration > 0 &&
+    !isSeeking &&
     visible;
 
   if (shouldTick && !progressTimerStop) {
     progressTimerStop = every(1, () => {
-      if (!active || !mediaState.isPlaying || !isHomeScreenVisible()) {
+      if (!active || !mediaState.isPlaying || isSeeking || !isHomeScreenVisible()) {
         stopProgressTimer();
         syncEqualizerState(false);
         return;
       }
       renderProgressOnly();
       // Event-driven track-end sync: trigger one MediaRemote refresh when local interpolation reaches track end
-      if (!isScrubbing && mediaState.duration > 0) {
+      if (!isScrubbing && !isSeeking && mediaState.duration > 0) {
         const liveEl = computeLiveElapsed();
         const trackEndKey = mediaState.title + "|" + mediaState.artist + "|" + Math.round(mediaState.duration);
         if (liveEl >= mediaState.duration - 0.3) {
@@ -1302,8 +1349,8 @@ function syncProgressTimerState() {
     stopProgressTimer();
   }
 
-  // Only run musical equalizer when playing + visible + not scrubbing (0% CPU otherwise)
-  syncEqualizerState(active && mediaState.hasTrack && mediaState.isPlaying && visible && !isScrubbing);
+  // Only run musical equalizer when playing + visible + not scrubbing + not seeking (0% CPU otherwise)
+  syncEqualizerState(active && mediaState.hasTrack && mediaState.isPlaying && visible && !isScrubbing && !isSeeking);
 }
 
 // ---------------- MediaRemote C bridge setup (already-loaded symbols only; no dlopen) ----------------
@@ -1314,16 +1361,29 @@ function initMediaRemoteBridge() {
     if (typeof tools.C !== "function" || typeof tools.F !== "function") return;
     mrTools = tools;
 
-    let hasGet = false;
-    let hasSend = false;
-    try { hasGet = !!tools.F("MRMediaRemoteGetNowPlayingInfo"); } catch (e) {}
-    try { hasSend = !!tools.F("MRMediaRemoteSendCommand"); } catch (e) {}
-    mrHasSendCmd = hasSend;
+    const hasSym = (name) => {
+      try { return !!tools.F(name); } catch (e) { return false; }
+    };
 
-    if (hasGet && typeof tools.block === "function") {
+    const hasGet = hasSym("MRMediaRemoteGetNowPlayingInfo");
+    mrHasSendCmd = hasSym("MRMediaRemoteSendCommand");
+    const hasGetClient = hasSym("MRMediaRemoteGetNowPlayingClient");
+    mrHasClientBundleId = hasSym("MRNowPlayingClientGetBundleIdentifier");
+    mrHasClientParentBundleId = hasSym("MRNowPlayingClientGetParentApplicationBundleIdentifier");
+    const hasGetSupported = hasSym("MRMediaRemoteGetSupportedCommands");
+    mrHasCmdInfoGetCmd = hasSym("MRMediaRemoteCommandInfoGetCommand");
+    mrHasCmdInfoGetEnabled = hasSym("MRMediaRemoteCommandInfoGetEnabled");
+    mrHasSetElapsedTime = hasSym("MRMediaRemoteSetElapsedTime");
+
+    if (typeof tools.block === "function") {
       try {
         mrMainQueue = tools.F("_dispatch_main_q");
-        if (mrMainQueue) {
+      } catch (e) {
+        mrMainQueue = 0n;
+      }
+
+      if (hasGet && mrMainQueue) {
+        try {
           mrCallbackBlock = tools.block(rawInfo => {
             mrInFlight = false;
             const mode = mrRequestMode;
@@ -1337,9 +1397,43 @@ function initMediaRemoteBridge() {
             return undefined;
           }, "@");
           mrHasGetInfo = !!(mrCallbackBlock && mrCallbackBlock.p);
+        } catch (e) {
+          log("WARN: MediaRemote info block init failed: " + e);
         }
-      } catch (e) {
-        log("WARN: MediaRemote block init failed: " + e);
+      }
+
+      // Reusable single block for MRMediaRemoteGetNowPlayingClient (zero native block leaks)
+      if (hasGetClient && mrMainQueue) {
+        try {
+          mrClientCallbackBlock = tools.block(rawClient => {
+            mrClientInFlight = false;
+            const cb = mrClientPendingCb;
+            mrClientPendingCb = null;
+            if (!active || typeof cb !== "function") return undefined;
+            safe("mrClientCallback", () => cb(rawClient));
+            return undefined;
+          }, "@");
+          mrHasGetClient = !!(mrClientCallbackBlock && mrClientCallbackBlock.p);
+        } catch (e) {
+          log("WARN: MediaRemote client block init failed: " + e);
+        }
+      }
+
+      // Reusable single block for MRMediaRemoteGetSupportedCommands (zero native block leaks)
+      if (hasGetSupported && mrMainQueue) {
+        try {
+          mrSupportedCmdsBlock = tools.block(rawCmds => {
+            mrCmdsInFlight = false;
+            const cb = mrSupportedCmdsPendingCb;
+            mrSupportedCmdsPendingCb = null;
+            if (!active || typeof cb !== "function") return undefined;
+            safe("mrSupportedCmdsCallback", () => cb(rawCmds));
+            return undefined;
+          }, "@");
+          mrHasGetSupportedCmds = !!(mrSupportedCmdsBlock && mrSupportedCmdsBlock.p);
+        } catch (e) {
+          log("WARN: MediaRemote supported-commands block init failed: " + e);
+        }
       }
     }
   });
@@ -1422,7 +1516,7 @@ function applyMediaInfo(info, apiName, mcHint, preserveCachedArtwork) {
     const hasTrack = !!(title || artist || artBytes > 0 || duration > 0 || (mcHint && mcHint.hasTrack));
     const effectiveRate = Number.isFinite(rateRaw) ? rateRaw : (playing ? 1 : 0);
     const sameTrack = hasTrack && title === mediaState.title && artist === mediaState.artist;
-    const holdSeekPos = !isScrubbing && sameTrack && Date.now() < scrubHoldUntilMs;
+    const holdSeekPos = !isScrubbing && sameTrack && (isSeeking || Date.now() < scrubHoldUntilMs);
     if (!sameTrack) {
       scrubHoldUntilMs = 0;
       lastTrackEndSyncKey = "";
@@ -1790,6 +1884,10 @@ function sendMediaRemoteCommand(mc, cmdCode, optionsDict, attempts) {
 function sendPlaybackCommand(action) {
   safe("cmd:" + action, () => {
     if (!active) return;
+    if (isSeeking || Date.now() < seekSuppressTapUntilMs) {
+      debugLog("[BTN] Suppressed tap [" + action + "]: long-press seek active/just ended");
+      return;
+    }
     markUserInteractiveWake();
 
     debugLog("[BTN 1/5] Tap detected: action=" + action);
@@ -1936,12 +2034,608 @@ function seekToPlaybackPosition(targetSec) {
       mediaState.timestampSec = Date.now() / 1000;
       lastTrackEndSyncKey = "";
       scrubHoldUntilMs = Date.now() + 1400;
-      after(0.45, () => { if (active && !isScrubbing) refreshMedia("seek-fast", true); });
-      after(1.3, () => { if (active && !isScrubbing) refreshMedia("seek-settle", true); });
+      after(0.45, () => { if (active && !isScrubbing && !isSeeking) refreshMedia("seek-fast", true); });
+      after(1.3, () => { if (active && !isScrubbing && !isSeeking) refreshMedia("seek-settle", true); });
     } else {
       scrubHoldUntilMs = 0;
       renderProgressOnly();
     }
+  });
+}
+
+// ---------------- Haptics, Artwork Tap -> Launch Now Playing App ----------------
+function triggerLightHaptic() {
+  safe("hapticLight", () => {
+    if (!impactGenerator) {
+      impactGenerator = safeAllocInit("UIImpactFeedbackGenerator", "initWithStyle:", 0); // UIImpactFeedbackStyleLight
+    }
+    if (!impactGenerator) return;
+    if (canCall(impactGenerator, "prepare")) safeCall(impactGenerator, "prepare");
+    if (canCall(impactGenerator, "impactOccurred")) safeCall(impactGenerator, "impactOccurred");
+  });
+}
+
+function isHomeEditingMode() {
+  return safe("isEditingMode", () => {
+    const ic = getIconController();
+    if (ic && canCall(ic, "isEditing") && !!safeCall(ic, "isEditing")) return true;
+    const im = getIconManager();
+    if (im && canCall(im, "isEditing") && !!safeCall(im, "isEditing")) return true;
+    return false;
+  }, false);
+}
+
+function animateArtworkTap() {
+  const targetView = artworkShadowView || artworkView;
+  if (!targetView) return;
+  safe("artworkTapAnim", () => {
+    const s = UI.artworkTapScale;
+    const UIV = safeClass("UIView");
+    const canAnim = !!(UIV && canCall(UIV, "beginAnimations:context:") &&
+      canCall(UIV, "setAnimationDuration:") && canCall(UIV, "commitAnimations"));
+    if (canAnim) {
+      safeCall(UIV, "beginAnimations:context:", null, null);
+      safeCall(UIV, "setAnimationDuration:", UI.artworkTapDownDuration);
+      if (canCall(UIV, "setAnimationBeginsFromCurrentState:")) {
+        safeCall(UIV, "setAnimationBeginsFromCurrentState:", true);
+      }
+    }
+    safeCall(targetView, "setTransform:", [s, 0, 0, s, 0, 0]);
+    if (canAnim) safeCall(UIV, "commitAnimations");
+
+    after(UI.artworkTapDownDuration, () => {
+      if (!active || !targetView) return;
+      safe("artworkTapRelease", () => {
+        const UIV2 = safeClass("UIView");
+        const canAnim2 = !!(UIV2 && canCall(UIV2, "beginAnimations:context:") &&
+          canCall(UIV2, "setAnimationDuration:") && canCall(UIV2, "commitAnimations"));
+        if (canAnim2) {
+          safeCall(UIV2, "beginAnimations:context:", null, null);
+          safeCall(UIV2, "setAnimationDuration:", 0.18);
+          if (canCall(UIV2, "setAnimationBeginsFromCurrentState:")) {
+            safeCall(UIV2, "setAnimationBeginsFromCurrentState:", true);
+          }
+          if (canCall(UIV2, "setAnimationCurve:")) {
+            safeCall(UIV2, "setAnimationCurve:", 2); // EaseOut
+          }
+        }
+        safeCall(targetView, "setTransform:", [1, 0, 0, 1, 0, 0]);
+        if (canAnim2) safeCall(UIV2, "commitAnimations");
+      });
+    });
+  });
+}
+
+function openBundleIdViaWorkspaceOrApp(bundleId) {
+  if (!bundleId) return false;
+  return safe("launchFallback:" + bundleId, () => {
+    const LSW = safeClass("LSApplicationWorkspace");
+    if (LSW && canCall(LSW, "defaultWorkspace")) {
+      const ws = safeCall(LSW, "defaultWorkspace");
+      if (ws && canCall(ws, "openApplicationWithBundleID:")) {
+        const ok = !!safeCall(ws, "openApplicationWithBundleID:", bundleId);
+        debugLog("[APP] LSApplicationWorkspace.openApplicationWithBundleID:(" + bundleId + ") -> " + ok);
+        if (ok) return true;
+      }
+    }
+    const UIApp = safeClass("UIApplication");
+    if (UIApp && canCall(UIApp, "sharedApplication")) {
+      const app = safeCall(UIApp, "sharedApplication");
+      if (app && canCall(app, "launchApplicationWithIdentifier:suspended:")) {
+        const ok = !!safeCall(app, "launchApplicationWithIdentifier:suspended:", bundleId, false);
+        debugLog("[APP] UIApplication.launchApplicationWithIdentifier:(" + bundleId + ") -> " + ok);
+        if (ok) return true;
+      }
+    }
+    return false;
+  }, false);
+}
+
+function isInstalledApplicationBundleId(bundleId) {
+  if (!bundleId) return false;
+  return safe("checkAppInstalled", () => {
+    const Proxy = safeClass("LSApplicationProxy");
+    if (!Proxy || !canCall(Proxy, "applicationProxyForIdentifier:")) return true; // cannot check -> assume launchable
+    const proxy = safeCall(Proxy, "applicationProxyForIdentifier:", bundleId);
+    if (!proxy) return false;
+    if (canCall(proxy, "appState")) {
+      const st = safeCall(proxy, "appState");
+      if (st && canCall(st, "isInstalled") && !safeCall(st, "isInstalled")) return false;
+      if (st && canCall(st, "isValid") && !safeCall(st, "isValid")) return false;
+    }
+    return true;
+  }, true);
+}
+
+function launchBundleIdCandidates(candidates, index, seq, onAllFailed) {
+  if (!active || seq !== appLaunchSeq) return;
+  if (!Array.isArray(candidates) || index >= candidates.length) {
+    if (typeof onAllFailed === "function") onAllFailed();
+    return;
+  }
+  const bid = candidates[index];
+  if (!bid) {
+    launchBundleIdCandidates(candidates, index + 1, seq, onAllFailed);
+    return;
+  }
+
+  // If this candidate is not an installed app (e.g. background extension/daemon) and another candidate or fallback exists, skip ahead
+  if (!isInstalledApplicationBundleId(bid) && (index + 1 < candidates.length || typeof onAllFailed === "function")) {
+    debugLog("[APP] Skipping non-installed bundleId: " + bid);
+    launchBundleIdCandidates(candidates, index + 1, seq, onAllFailed);
+    return;
+  }
+
+  safe("launchApp:" + bid, () => {
+    const FBS = safeClass("FBSOpenApplicationService");
+    const svc = (FBS && canCall(FBS, "serviceWithDefaultShellEndpoint"))
+      ? safeCall(FBS, "serviceWithDefaultShellEndpoint")
+      : null;
+
+    if (svc && canCall(svc, "openApplication:withOptions:completion:")) {
+      // Pass nil completion: FBSOpenApplicationService invokes its completion on a background XPC queue,
+      // which must never re-enter resident.js's main-thread JSContext. Verify foregrounding safely on main thread instead.
+      safeCall(svc, "openApplication:withOptions:completion:", bid, null, null);
+      debugLog("[APP] Dispatched FBSOpenApplicationService for " + bid);
+
+      after(0.45, () => {
+        if (!active || seq !== appLaunchSeq) return;
+        // If an app is now frontmost or Home Screen disappeared, launch succeeded
+        if (!homeScreenActive || isFrontMostAppActive() || !isScreenOnAndUnlocked()) return;
+        debugLog("[APP] FBSOpenApplicationService did not foreground " + bid + "; falling back");
+        if (!openBundleIdViaWorkspaceOrApp(bid)) {
+          launchBundleIdCandidates(candidates, index + 1, seq, onAllFailed);
+        }
+      });
+      return;
+    }
+
+    // Fallback: LSApplicationWorkspace -> UIApplication -> next candidate (e.g. parent bundle ID)
+    if (!openBundleIdViaWorkspaceOrApp(bid)) {
+      launchBundleIdCandidates(candidates, index + 1, seq, onAllFailed);
+    }
+  });
+}
+
+function extractMRClientBundleIds(rawClient) {
+  const out = { bundleId: "", parentBundleId: "" };
+  if (!rawClient) return out;
+  return safe("extractMRClient", () => {
+    // 1. Try ObjC properties on MRClient if bridged
+    if (mrTools && typeof mrTools.wrap === "function") {
+      const obj = mrTools.wrap(rawClient);
+      if (obj) {
+        if (canCall(obj, "bundleIdentifier")) {
+          out.bundleId = toSafeString(safeCall(obj, "bundleIdentifier")).trim();
+        }
+        if (canCall(obj, "parentApplicationBundleIdentifier")) {
+          out.parentBundleId = toSafeString(safeCall(obj, "parentApplicationBundleIdentifier")).trim();
+        }
+      }
+    }
+    // 2. Dynamic MediaRemote C API fallback (MRNowPlayingClientGetBundleIdentifier / ParentApplicationBundleIdentifier)
+    if (mrTools && typeof mrTools.keep === "function" && typeof mrTools.C === "function" &&
+        typeof mrTools.nativeAt === "function" && typeof mrTools.wrap === "function") {
+      const kept = mrTools.keep(rawClient);
+      if (kept && kept.p && kept.p !== 0n) {
+        if (!out.bundleId && mrHasClientBundleId) {
+          const cfStr = mrTools.C("MRNowPlayingClientGetBundleIdentifier", kept.p);
+          if (cfStr && cfStr !== 0n) {
+            out.bundleId = toSafeString(mrTools.wrap(mrTools.nativeAt(cfStr))).trim();
+          }
+        }
+        if (!out.parentBundleId && mrHasClientParentBundleId) {
+          const cfParent = mrTools.C("MRNowPlayingClientGetParentApplicationBundleIdentifier", kept.p);
+          if (cfParent && cfParent !== 0n) {
+            out.parentBundleId = toSafeString(mrTools.wrap(mrTools.nativeAt(cfParent))).trim();
+          }
+        }
+        if (kept.inv === null) { /* keep reference alive */ }
+      }
+    }
+    return out;
+  }, out);
+}
+
+function requestNowPlayingClientBundleIds(cb) {
+  if (!mrHasGetClient || !mrTools || !mrMainQueue || !mrClientCallbackBlock || !mrClientCallbackBlock.p) {
+    cb({ bundleId: "", parentBundleId: "" });
+    return;
+  }
+  const now = Date.now();
+  if (mrClientInFlight && (now - mrClientLastMs) < 3000) {
+    cb({ bundleId: "", parentBundleId: "" });
+    return;
+  }
+  mrClientInFlight = true;
+  mrClientLastMs = now;
+  mrClientPendingCb = (rawClient) => cb(extractMRClientBundleIds(rawClient));
+  const ok = safe("MRGetNowPlayingClient", () => {
+    mrTools.C("MRMediaRemoteGetNowPlayingClient", mrMainQueue, mrClientCallbackBlock.p);
+    return true;
+  }, false);
+  if (!ok) {
+    mrClientInFlight = false;
+    mrClientPendingCb = null;
+    cb({ bundleId: "", parentBundleId: "" });
+  }
+}
+
+function handleArtworkTap(gesture) {
+  safe("handleArtworkTap", () => {
+    if (!active || isSeeking || isScrubbing) return;
+    if (isHomeEditingMode()) {
+      debugLog("[APP] Artwork tap ignored: Home Screen is in editing (jiggle) mode");
+      return;
+    }
+    markUserInteractiveWake();
+
+    const mc = getMediaController();
+    const session = hasLiveMediaSession(mc);
+    if (!session.hasActiveSession && !mediaState.hasTrack) {
+      debugLog("[APP] Artwork tap ignored: no active Now Playing app/track");
+      return;
+    }
+
+    // Visual & tactile feedback immediately on tap
+    triggerLightHaptic();
+    animateArtworkTap();
+
+    // Priority 1: SBMediaController.sharedInstance.nowPlayingApplication.bundleIdentifier
+    let sbBundleId = "";
+    if (mc && canCall(mc, "nowPlayingApplication")) {
+      const npApp = safeCall(mc, "nowPlayingApplication");
+      if (npApp) {
+        if (canCall(npApp, "bundleIdentifier")) {
+          sbBundleId = toSafeString(safeCall(npApp, "bundleIdentifier")).trim();
+        }
+        if (!sbBundleId && canCall(npApp, "applicationBundleIdentifier")) {
+          sbBundleId = toSafeString(safeCall(npApp, "applicationBundleIdentifier")).trim();
+        }
+      }
+    }
+
+    const launchSeq = ++appLaunchSeq;
+    const fallbackViaMediaRemote = (excludeBid) => {
+      if (!active || launchSeq !== appLaunchSeq) return;
+      requestNowPlayingClientBundleIds((mrIds) => {
+        if (!active || launchSeq !== appLaunchSeq) return;
+        const list = [];
+        if (mrIds.bundleId && mrIds.bundleId !== excludeBid) list.push(mrIds.bundleId);
+        if (mrIds.parentBundleId && mrIds.parentBundleId !== excludeBid && !list.includes(mrIds.parentBundleId)) {
+          list.push(mrIds.parentBundleId);
+        }
+        if (!list.length) {
+          debugLog("[APP] Could not resolve fallback Now Playing bundle identifier");
+          return;
+        }
+        debugLog("[APP] Resolved Now Playing bundleId via MediaRemote: " + list.join(" -> "));
+        launchBundleIdCandidates(list, 0, launchSeq, null);
+      });
+    };
+
+    if (sbBundleId) {
+      debugLog("[APP] Launching Now Playing app via SBMediaController: " + sbBundleId);
+      launchBundleIdCandidates([sbBundleId], 0, launchSeq, () => fallbackViaMediaRemote(sbBundleId));
+      return;
+    }
+
+    // Priority 2: Fallback to MediaRemote MRMediaRemoteGetNowPlayingClient
+    fallbackViaMediaRemote("");
+  });
+}
+
+// ---------------- Long-Press Rewind / Fast-Forward Seek ----------------
+function parseSupportedSeekCommands(rawCmds) {
+  const enabled = new Set();
+  if (!rawCmds) return enabled;
+  return safe("parseSupportedCmds", () => {
+    const wrapped = (mrTools && typeof mrTools.wrap === "function") ? mrTools.wrap(rawCmds) : rawCmds;
+    let items = null;
+    if (Array.isArray(wrapped)) {
+      items = wrapped;
+    } else if (wrapped && canCall(wrapped, "count") && canCall(wrapped, "objectAtIndex:")) {
+      const n = Math.min(128, Math.max(0, toSafeNumber(safeCall(wrapped, "count"), 0)));
+      items = [];
+      for (let i = 0; i < n; i++) {
+        items.push(safeCall(wrapped, "objectAtIndex:", i));
+      }
+    }
+    if (!items) return enabled;
+
+    for (const item of items) {
+      if (!item) continue;
+      let cmd = -1;
+      let isEn = false;
+
+      // Try C API MRMediaRemoteCommandInfoGetCommand / Enabled via tools.C
+      if (mrTools && mrHasCmdInfoGetCmd && mrHasCmdInfoGetEnabled &&
+          typeof mrTools.keep === "function" && typeof mrTools.unwrap === "function") {
+        try {
+          const kept = mrTools.keep(mrTools.unwrap(item));
+          if (kept && kept.p && kept.p !== 0n) {
+            cmd = Number(mrTools.C("MRMediaRemoteCommandInfoGetCommand", kept.p) & 0xffffffffn);
+            isEn = Number(mrTools.C("MRMediaRemoteCommandInfoGetEnabled", kept.p) & 0xffn) !== 0;
+            if (kept.inv === null) { /* keep alive */ }
+          }
+        } catch (e) {}
+      }
+
+      // ObjC MRCommandInfo property fallback
+      if (cmd < 0 && canCall(item, "command")) {
+        cmd = toSafeNumber(safeCall(item, "command"), -1);
+        isEn = canCall(item, "isEnabled") ? !!safeCall(item, "isEnabled") : true;
+      }
+
+      if (cmd >= 0 && isEn) {
+        enabled.add(cmd);
+      }
+    }
+    return enabled;
+  }, enabled);
+}
+
+function querySupportedCommandsAsync(cb) {
+  if (!mrHasGetSupportedCmds || !mrTools || !mrMainQueue || !mrSupportedCmdsBlock || !mrSupportedCmdsBlock.p) {
+    cb(null);
+    return;
+  }
+  const now = Date.now();
+  if (mrCmdsInFlight && (now - mrCmdsLastMs) < 3000) {
+    cb(null);
+    return;
+  }
+  mrCmdsInFlight = true;
+  mrCmdsLastMs = now;
+  mrSupportedCmdsPendingCb = (rawCmds) => cb(parseSupportedSeekCommands(rawCmds));
+  const ok = safe("MRGetSupportedCommands", () => {
+    mrTools.C("MRMediaRemoteGetSupportedCommands", mrMainQueue, mrSupportedCmdsBlock.p);
+    return true;
+  }, false);
+  if (!ok) {
+    mrCmdsInFlight = false;
+    mrSupportedCmdsPendingCb = null;
+    cb(null);
+  }
+}
+
+function dispatchElapsedTimeSeek(targetSec) {
+  safe("seekElapsedStep", () => {
+    if (!active || !Number.isFinite(targetSec)) return;
+    const clamped = Math.max(0, mediaState.duration > 0 ? Math.min(mediaState.duration, targetSec) : targetSec);
+    const mc = getMediaController();
+    const attempts = [];
+    let executed = false;
+
+    const NSDict = safeClass("NSDictionary");
+    const posNum = makeNSNumber(clamped);
+    const optsDict = (NSDict && posNum && canCall(NSDict, "dictionaryWithObject:forKey:"))
+      ? safeCall(NSDict, "dictionaryWithObject:forKey:", posNum, MR_OPT_PLAYBACK_POSITION)
+      : null;
+
+    // Sends kMRChangePlaybackPositionCommand (24) — the ARM64-safe MediaRemote equivalent of MRMediaRemoteSetElapsedTime
+    if (optsDict) {
+      const mrRes = sendMediaRemoteCommand(mc, MR_CMD_CHANGE_POSITION, optsDict, attempts);
+      if (mrRes.ok) executed = true;
+    }
+
+    if (!executed) {
+      const MP = safeClass("MPMusicPlayerController");
+      const player = (MP && canCall(MP, "systemMusicPlayer")) ? safeCall(MP, "systemMusicPlayer") : null;
+      if (player && canCall(player, "setCurrentPlaybackTime:")) {
+        safeCall(player, "setCurrentPlaybackTime:", clamped);
+        executed = true;
+      }
+    }
+    if (!executed) {
+      debugLog("[SEEK-LP] Elapsed time step dispatch failed (" + formatTime(clamped) + "): " + attempts.join("; "));
+    }
+  });
+}
+
+function performTimerSeekStep(dir, seq) {
+  if (!active || !isSeeking || seekMode !== "timer" || seq !== seekToken) {
+    stopActiveSeek("timer-guard");
+    return;
+  }
+  const heldMs = Date.now() - seekStartMs;
+  const stepSec = heldMs >= UI.seekAccelDelayMs ? UI.seekStepFast : UI.seekStepNormal;
+  const maxDur = mediaState.duration > 0 ? mediaState.duration : Number.POSITIVE_INFINITY;
+  seekCurrentSec = Math.max(0, Math.min(maxDur, seekCurrentSec + dir * stepSec));
+
+  // Immediately update local seek bar & elapsed/remaining labels
+  mediaState.elapsedBase = seekCurrentSec;
+  mediaState.timestampSec = Date.now() / 1000;
+  scrubHoldUntilMs = Date.now() + 1400;
+  lastTrackEndSyncKey = "";
+  renderProgressOnly();
+
+  dispatchElapsedTimeSeek(seekCurrentSec);
+}
+
+function startTimerSeek(dir, seq) {
+  if (!active || !isSeeking || seq !== seekToken) return;
+  if (seekMode === "timer") return;
+  seekMode = "timer";
+  seekCurrentSec = computeLiveElapsed();
+  debugLog("[SEEK-LP] Starting timer seek fallback (dir=" + (dir > 0 ? "FF" : "REW") +
+    ", interval=" + UI.seekTimerInterval + "s, step=" + UI.seekStepNormal + "s->" + UI.seekStepFast + "s)");
+  performTimerSeekStep(dir, seq);
+  if (seekTimerStop) {
+    safe("stopPrevSeekTimer", () => seekTimerStop());
+    seekTimerStop = null;
+  }
+  seekTimerStop = every(UI.seekTimerInterval, () => performTimerSeekStep(dir, seq));
+}
+
+function stopActiveSeek(reason) {
+  if (!isSeeking && !seekTimerStop) return;
+  safe("stopSeek:" + reason, () => {
+    const prevMode = seekMode;
+    const prevDir = seekDirection;
+    seekToken++;
+    if (seekTimerStop) {
+      safe("stopSeekTimer", () => seekTimerStop());
+      seekTimerStop = null;
+    }
+
+    if (isSeeking && prevMode === "standard" && prevDir !== 0) {
+      const endCmd = prevDir > 0 ? MR_CMD_END_FF : MR_CMD_END_REW;
+      const mc = getMediaController();
+      const attempts = [];
+      const res = sendMediaRemoteCommand(mc, endCmd, null, attempts);
+      debugLog("[SEEK-LP] Sent standard end command (" + endCmd + ") on " + reason + ": ok=" + res.ok);
+    } else if (isSeeking) {
+      debugLog("[SEEK-LP] Stopped seek (mode=" + prevMode + ", reason=" + reason + ")");
+    }
+
+    isSeeking = false;
+    seekDirection = 0;
+    seekMode = "none";
+    seekStartMs = 0;
+    seekSuppressTapUntilMs = Date.now() + 350;
+
+    springButtonRelease(prevButton);
+    springButtonRelease(nextButton);
+
+    if (active && reason !== "detach" && reason !== "card-hidden" && reason !== "home-disappear" && reason !== "screen-off") {
+      after(0.35, () => { if (active && !isSeeking && !isScrubbing) refreshMedia("seek-lp-fast", true); });
+      after(1.1, () => { if (active && !isSeeking && !isScrubbing) refreshMedia("seek-lp-settle", true); });
+    }
+    syncProgressTimerState();
+  });
+}
+
+function handleButtonLongPress(dir, gesture) {
+  safe("btnLongPress", () => {
+    if (!active || !gesture) return;
+    const state = toSafeNumber(safeCall(gesture, "state"), 0);
+
+    if (state === 1) { // UIGestureRecognizerStateBegan
+      markUserInteractiveWake();
+      if (isSeeking) stopActiveSeek("restart");
+
+      const mc = getMediaController();
+      const session = hasLiveMediaSession(mc);
+      if (!session.hasActiveSession) {
+        debugLog("[SEEK-LP] Ignored long-press: no active Now Playing session");
+        return;
+      }
+
+      isSeeking = true;
+      seekDirection = dir;
+      seekMode = "pending";
+      seekStartMs = Date.now();
+      seekCurrentSec = computeLiveElapsed();
+      const seq = ++seekToken;
+
+      triggerLightHaptic();
+      stopProgressTimer();
+      syncEqualizerState(false);
+
+      if (mrHasGetSupportedCmds) {
+        // Safety fallback if MRMediaRemoteGetSupportedCommands takes too long
+        after(0.14, () => {
+          if (active && isSeeking && seekMode === "pending" && seq === seekToken) {
+            startTimerSeek(dir, seq);
+          }
+        });
+        querySupportedCommandsAsync((enabledSet) => {
+          if (!active || !isSeeking || seekMode !== "pending" || seq !== seekToken) return;
+          // MPRemoteCommandCenter apps advertise 8 (BeginFF) / 10 (BeginRew) and may omit separate 9/11 entries
+          const supportsStd = !!(enabledSet && (dir > 0
+            ? (enabledSet.has(MR_CMD_BEGIN_FF) || enabledSet.has(MR_CMD_END_FF))
+            : (enabledSet.has(MR_CMD_BEGIN_REW) || enabledSet.has(MR_CMD_END_REW))));
+
+          if (supportsStd) {
+            const beginCmd = dir > 0 ? MR_CMD_BEGIN_FF : MR_CMD_BEGIN_REW;
+            const attempts = [];
+            const res = sendMediaRemoteCommand(getMediaController(), beginCmd, null, attempts);
+            if (res.ok) {
+              seekMode = "standard";
+              debugLog("[SEEK-LP] Started standard seek (cmd=" + beginCmd + " via " + res.winner + ")");
+              return;
+            }
+          }
+          startTimerSeek(dir, seq);
+        });
+      } else {
+        startTimerSeek(dir, seq);
+      }
+    } else if (state === 3 || state === 4 || state === 5) { // Ended / Cancelled / Failed
+      stopActiveSeek("gesture-state-" + state);
+    }
+  });
+}
+
+// ---------------- Jiggle-Mode (Home Screen Editing) Long-Press Blocker ----------------
+function shouldJiggleBlockPreventGesture(self, other) {
+  if (!other || !active || !cardView) return false;
+  return safe("jiggleCanPrevent", () => {
+    // Never block pan or swipe gestures (Home Screen page swipes, Today View, App Library, Spotlight)
+    if (isKindOf(other, "UIPanGestureRecognizer") || isKindOf(other, "UISwipeGestureRecognizer")) {
+      return false;
+    }
+    // Never block gestures attached to cardView itself or any descendant view (scrub bar, artwork tap, prev/next long-press)
+    const otherView = canCall(other, "view") ? safeCall(other, "view") : null;
+    if (otherView) {
+      if (isSameObj(otherView, cardView)) return false;
+      if (canCall(otherView, "isDescendantOfView:") && safeCall(otherView, "isDescendantOfView:", cardView)) {
+        return false;
+      }
+    }
+    // Block ancestor/SpringBoard long-press recognizers (jiggle/editing mode)
+    return true;
+  }, false);
+}
+
+function shouldJiggleBlockBePreventedBy(self, other) {
+  if (!other || !active || !cardView) return true;
+  return safe("jiggleCanBePrevented", () => {
+    // Allow Home Screen pan/swipe gestures to supersede the jiggle blocker cleanly
+    if (isKindOf(other, "UIPanGestureRecognizer") || isKindOf(other, "UISwipeGestureRecognizer")) {
+      return true;
+    }
+    // Never allow SpringBoard's ancestor long-press (or child gestures) to prevent this blocker
+    return false;
+  }, true);
+}
+
+function ensureJiggleBlockGestureClass() {
+  if (jiggleBlockGestureClass) return jiggleBlockGestureClass;
+  if (typeof newClass === "function") {
+    safe("newClassJiggleBlock", () => {
+      jiggleBlockGestureClass = newClass("JinsbHNPJiggleBlockGestureRecognizer", "UILongPressGestureRecognizer", {
+        "canPreventGestureRecognizer:": ["B24@0:8@16", (self, orig, other) => shouldJiggleBlockPreventGesture(self, other)],
+        "canBePreventedByGestureRecognizer:": ["B24@0:8@16", (self, orig, other) => shouldJiggleBlockBePreventedBy(self, other)]
+      });
+    });
+  }
+  return jiggleBlockGestureClass;
+}
+
+function wireJiggleBlockGesture(rootCard) {
+  if (!rootCard) return;
+  const target = ensureActionTarget();
+  if (!target) return;
+  safe("wireJiggleBlock", () => {
+    let gr = null;
+    const CustomCls = ensureJiggleBlockGestureClass();
+    if (CustomCls && canCall(CustomCls, "alloc")) {
+      const raw = safeCall(CustomCls, "alloc");
+      if (raw && canCall(raw, "initWithTarget:action:")) {
+        gr = safeCall(raw, "initWithTarget:action:", target, "hnp_jiggleBlock:");
+      }
+    }
+    if (!gr) {
+      gr = safeAllocInit("UILongPressGestureRecognizer", "initWithTarget:action:", target, "hnp_jiggleBlock:");
+    }
+    if (!gr) return;
+    safeCall(gr, "setMinimumPressDuration:", UI.jiggleBlockDuration);
+    safeCall(gr, "setAllowableMovement:", UI.jiggleBlockMovement);
+    safeCall(gr, "setCancelsTouchesInView:", false);
+    safeCall(rootCard, "addGestureRecognizer:", gr);
+    jiggleBlockGesture = gr;
   });
 }
 
@@ -1956,6 +2650,10 @@ function ensureActionTarget() {
         "hnp_next:": ["v24@0:8@16", () => sendPlaybackCommand("next")],
         "hnp_btnDown:": ["v24@0:8@16", (self, orig, sender) => pressButtonDown(sender)],
         "hnp_btnCancel:": ["v24@0:8@16", (self, orig, sender) => springButtonRelease(sender)],
+        "hnp_prevLongPress:": ["v24@0:8@16", (self, orig, gesture) => handleButtonLongPress(-1, gesture)],
+        "hnp_nextLongPress:": ["v24@0:8@16", (self, orig, gesture) => handleButtonLongPress(1, gesture)],
+        "hnp_artworkTap:": ["v24@0:8@16", (self, orig, gesture) => handleArtworkTap(gesture)],
+        "hnp_jiggleBlock:": ["v24@0:8@16", () => {}],
         "hnp_scrub:": ["v24@0:8@16", (self, orig, gesture) => handleScrubGesture(gesture)],
         "hnp_scrubTap:": ["v24@0:8@16", (self, orig, gesture) => handleScrubTap(gesture)],
         "hnp_mediaChanged:": ["v24@0:8@16", () => scheduleMediaRefresh(0.15, "notif", true)]
@@ -1978,6 +2676,18 @@ function wireButton(btn, actionName, tag) {
     safeCall(btn, "addTarget:action:forControlEvents:", target, "hnp_btnDown:", 1);        // TouchDown
     safeCall(btn, "addTarget:action:forControlEvents:", target, sel, 64);                 // TouchUpInside
     safeCall(btn, "addTarget:action:forControlEvents:", target, "hnp_btnCancel:", 384);   // TouchUpOutside | TouchCancel
+
+    if (actionName === "prev" || actionName === "next") {
+      const lpSel = actionName === "prev" ? "hnp_prevLongPress:" : "hnp_nextLongPress:";
+      const lp = safeAllocInit("UILongPressGestureRecognizer", "initWithTarget:action:", target, lpSel);
+      if (lp) {
+        safeCall(lp, "setMinimumPressDuration:", UI.seekLongPressDuration);
+        safeCall(lp, "setCancelsTouchesInView:", true);
+        safeCall(btn, "addGestureRecognizer:", lp);
+        if (actionName === "prev") prevLongPressGesture = lp;
+        else nextLongPressGesture = lp;
+      }
+    }
   } else {
     safeCall(btn, "addTarget:action:forControlEvents:", btn, "isHidden", 64);
     if (!bridgeBtnHookInstalled && typeof hook === "function") {
@@ -2081,6 +2791,7 @@ function registerObserversAndHooks() {
     tryHook("SBRootFolderController", "viewDidDisappear:", (self, orig) => {
       orig();
       cancelFolderCloseRecheck();
+      stopActiveSeek("home-disappear");
       homeScreenActive = false;
       stopProgressTimer();
       syncEqualizerState(false);
@@ -2213,6 +2924,7 @@ function registerObserversAndHooks() {
         const screenLive = isScreenOnAndUnlocked();
         displayOff = !screenLive;
         if (!screenLive) {
+          stopActiveSeek("screen-off");
           stopProgressTimer();
           syncEqualizerState(false);
           stopHeartbeatTimer();
@@ -3896,17 +4608,17 @@ function buildCard(frame) {
       safeCall(UIFont, "systemFontOfSize:", size);
   };
 
-  // 2. Artwork with soft drop shadow host + concentric continuous-curve clipped image view
+  // 2. Artwork with soft drop shadow host + concentric continuous-curve clipped image view (tappable to open Now Playing app)
   const artShadow = safeAllocInit("UIView", "initWithFrame:", [UI.padX, UI.padTop, UI.artworkSize, UI.artworkSize]);
   const art = safeAllocInit("UIImageView", "initWithFrame:", [0, 0, UI.artworkSize, UI.artworkSize]);
   if (artShadow && art) {
     safeCall(artShadow, "setClipsToBounds:", false);
-    safeCall(artShadow, "setUserInteractionEnabled:", false);
+    safeCall(artShadow, "setUserInteractionEnabled:", true);
     if (clearColor) safeCall(artShadow, "setBackgroundColor:", clearColor);
 
     safeCall(art, "setClipsToBounds:", true);
     safeCall(art, "setContentMode:", 4); // Center for placeholder symbol
-    safeCall(art, "setUserInteractionEnabled:", false);
+    safeCall(art, "setUserInteractionEnabled:", true);
     const al = safeCall(art, "layer");
     if (al) {
       safeCall(al, "setMasksToBounds:", true);
@@ -3915,6 +4627,15 @@ function buildCard(frame) {
     }
     const placeholderImg = makeSymbolImage("music.note", UI.placeholderSymbolSize, 5);
     if (placeholderImg) safeCall(art, "setImage:", placeholderImg);
+
+    const tapTarget = ensureActionTarget();
+    if (tapTarget) {
+      const artTap = safeAllocInit("UITapGestureRecognizer", "initWithTarget:action:", tapTarget, "hnp_artworkTap:");
+      if (artTap) {
+        safeCall(art, "addGestureRecognizer:", artTap);
+        artworkTapGesture = artTap;
+      }
+    }
 
     safeCall(artShadow, "addSubview:", art);
     safeCall(body, "addSubview:", artShadow);
@@ -4077,6 +4798,7 @@ function buildCard(frame) {
 
   layoutCardSubviews(w, h);
   applyThemeColors(choice);
+  wireJiggleBlockGesture(card);
   return card;
 }
 
@@ -4189,6 +4911,7 @@ function clearLayerAnimations(view) {
 
 function detach(reason) {
   safe("detach", () => {
+    stopActiveSeek("detach");
     stopHeartbeatTimer();
     stopProgressTimer();
     syncEqualizerState(false);
@@ -4198,6 +4921,18 @@ function detach(reason) {
     unregisterDarwinObservers();
 
     // Release gesture recognizers & button target-action links cleanly
+    if (cardView && jiggleBlockGesture && canCall(cardView, "removeGestureRecognizer:")) {
+      safeCall(cardView, "removeGestureRecognizer:", jiggleBlockGesture);
+    }
+    if (artworkView && artworkTapGesture && canCall(artworkView, "removeGestureRecognizer:")) {
+      safeCall(artworkView, "removeGestureRecognizer:", artworkTapGesture);
+    }
+    if (prevButton && prevLongPressGesture && canCall(prevButton, "removeGestureRecognizer:")) {
+      safeCall(prevButton, "removeGestureRecognizer:", prevLongPressGesture);
+    }
+    if (nextButton && nextLongPressGesture && canCall(nextButton, "removeGestureRecognizer:")) {
+      safeCall(nextButton, "removeGestureRecognizer:", nextLongPressGesture);
+    }
     if (progressHitView) {
       if (scrubPressGesture && canCall(progressHitView, "removeGestureRecognizer:")) {
         safeCall(progressHitView, "removeGestureRecognizer:", scrubPressGesture);
@@ -4214,6 +4949,7 @@ function detach(reason) {
       }
     }
     for (const bar of eqBars) clearLayerAnimations(bar);
+    clearLayerAnimations(artworkShadowView);
     clearLayerAnimations(glassBody);
     clearLayerAnimations(cardView);
 
@@ -4261,9 +4997,21 @@ function detach(reason) {
     progressFill = null;
     scrubPressGesture = null;
     scrubTapGesture = null;
+    artworkTapGesture = null;
+    prevLongPressGesture = null;
+    nextLongPressGesture = null;
+    jiggleBlockGesture = null;
+    impactGenerator = null;
     isScrubbing = false;
     scrubRatio = 0;
     scrubHoldUntilMs = 0;
+    isSeeking = false;
+    seekDirection = 0;
+    seekMode = "none";
+    seekStartMs = 0;
+    seekCurrentSec = 0;
+    seekToken++;
+    seekSuppressTapUntilMs = 0;
     prevButton = null;
     toggleButton = null;
     nextButton = null;
@@ -4280,6 +5028,11 @@ function detach(reason) {
     lastRenderedFillWidth = -1;
     refreshDebouncePending = false;
     mrInFlight = false;
+    mrClientInFlight = false;
+    mrClientPendingCb = null;
+    mrCmdsInFlight = false;
+    mrSupportedCmdsPendingCb = null;
+    appLaunchSeq++;
     lastTrackEndSyncKey = "";
     heartbeatCounter = 0;
     homeScreenActive = true;
@@ -4441,7 +5194,10 @@ debugLog("Starting HomeNowPlaying v" + VERSION + " [" + modeLabel + "] on " +
   (device ? (device.model + " iOS " + device.system + " (" + device.width + "x" + device.height + " @" + device.scale + "x)") : "unknown device") +
   " | APIs: SBMediaController=" + (mcProbe ? "yes" : "no") +
   ", MRGetInfo=" + (mrHasGetInfo ? "yes" : "no") +
-  ", MRSendCmd=" + (mrHasSendCmd ? "yes" : "no"));
+  ", MRSendCmd=" + (mrHasSendCmd ? "yes" : "no") +
+  ", MRGetClient=" + (mrHasGetClient ? "yes" : "no") +
+  ", MRGetCmds=" + (mrHasGetSupportedCmds ? "yes" : "no") +
+  ", MRSetElapsed=" + (mrHasSetElapsedTime ? "yes" : "no"));
 
 if (!attach("start")) {
   after(1.5, () => {
